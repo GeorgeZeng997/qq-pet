@@ -171,6 +171,26 @@ export const FriendsTab: React.FC<FriendsTabProps> = ({
     }
   };
 
+  const handlePokeAction = async (peerId: string) => {
+    if (sending) return;
+    setSending(true);
+    try {
+      await onSendPoke(peerId);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleFeedAction = async (peerId: string, item: ShopItem) => {
+    if (sending) return;
+    setSending(true);
+    try {
+      await onSendFeed(peerId, item);
+    } finally {
+      setSending(false);
+    }
+  };
+
   const handleCopyMyId = () => {
     if (!snapshot.myPetId) return;
     navigator.clipboard?.writeText(snapshot.myPetId);
@@ -362,7 +382,8 @@ export const FriendsTab: React.FC<FriendsTabProps> = ({
                         <button
                           type="button"
                           className="mini-btn"
-                          onClick={() => onSendPoke(peer.petId)}
+                          disabled={sending}
+                          onClick={() => handlePokeAction(peer.petId)}
                           title={`Poke ${peer.profile.name}`}
                         >
                           👉 Poke
@@ -411,7 +432,7 @@ export const FriendsTab: React.FC<FriendsTabProps> = ({
               type="button"
               className="dm-action-chip"
               disabled={!selectedPeer?.online || sending}
-              onClick={() => selectedPeer && onSendPoke(selectedPeer.petId)}
+              onClick={() => selectedPeer && handlePokeAction(selectedPeer.petId)}
               title="Poke your friend's desktop penguin"
             >
               👉 Poke
@@ -425,7 +446,7 @@ export const FriendsTab: React.FC<FriendsTabProps> = ({
                   type="button"
                   className="dm-action-chip"
                   disabled={!selectedPeer?.online || sending}
-                  onClick={() => selectedPeer && onSendFeed(selectedPeer.petId, item)}
+                  onClick={() => selectedPeer && handleFeedAction(selectedPeer.petId, item)}
                   title={
                     qty > 0
                       ? `Treat friend to ${item.name} (uses backpack x${qty})`

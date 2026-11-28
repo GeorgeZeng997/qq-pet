@@ -17,6 +17,13 @@ const files = fs
   .readdirSync(srcDir)
   .filter((name) => name === 'ruffle.js' || name.endsWith('.wasm'));
 
+const expected = new Set(files);
+for (const existing of fs.readdirSync(destDir)) {
+  if ((existing === 'ruffle.js' || existing.endsWith('.wasm')) && !expected.has(existing)) {
+    fs.unlinkSync(path.join(destDir, existing));
+  }
+}
+
 for (const name of files) {
   const src = path.join(srcDir, name);
   const dest = path.join(destDir, name);

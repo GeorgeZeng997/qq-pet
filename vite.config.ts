@@ -9,13 +9,20 @@ function copyRuffleAssets(): Plugin {
     const outDir = path.resolve(__dirname, 'public/ruffle');
     if (!fs.existsSync(srcDir)) return;
     fs.mkdirSync(outDir, { recursive: true });
-    for (const file of fs.readdirSync(srcDir)) {
-      if (file.endsWith('.wasm') || file === 'ruffle.js') {
-        const src = path.join(srcDir, file);
-        const dest = path.join(outDir, file);
-        if (!fs.existsSync(dest) || fs.statSync(src).mtimeMs > fs.statSync(dest).mtimeMs) {
-          fs.copyFileSync(src, dest);
-        }
+    const srcFiles = fs
+      .readdirSync(srcDir)
+      .filter((file) => file.endsWith('.wasm') || file === 'ruffle.js');
+    const expected = new Set(srcFiles);
+    for (const existing of fs.readdirSync(outDir)) {
+      if ((existing.endsWith('.wasm') || existing === 'ruffle.js') && !expected.has(existing)) {
+        fs.unlinkSync(path.join(outDir, existing));
+      }
+    }
+    for (const file of srcFiles) {
+      const src = path.join(srcDir, file);
+      const dest = path.join(outDir, file);
+      if (!fs.existsSync(dest) || fs.statSync(src).mtimeMs > fs.statSync(dest).mtimeMs) {
+        fs.copyFileSync(src, dest);
       }
     }
   };

@@ -57,6 +57,10 @@ function loadLayaAtlas(gender: PetGender, aniName: string): Promise<LoadedAtlas>
       const sortedKeys = Object.keys(json.frames).sort();
       const frames = sortedKeys.map((k) => json.frames[k]);
       return { frames, image };
+    })
+    .catch((err) => {
+      atlasCache.delete(key);
+      throw err;
     });
 
   atlasCache.set(key, promise);
@@ -65,7 +69,10 @@ function loadLayaAtlas(gender: PetGender, aniName: string): Promise<LoadedAtlas>
 
 function loadCodexSheet(): Promise<HTMLImageElement> {
   if (!codexImagePromise) {
-    codexImagePromise = loadImage('./assets/codex/spritesheet.png');
+    codexImagePromise = loadImage('./assets/codex/spritesheet.png').catch((err) => {
+      codexImagePromise = null;
+      throw err;
+    });
   }
   return codexImagePromise;
 }

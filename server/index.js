@@ -31,13 +31,15 @@ if (process.argv.includes('--derive-auth-key')) {
 // --- Configuration ---
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 18195);
-const WS_PATH = process.env.WS_PATH || '/ws';
+const WS_PATH = (process.env.WS_PATH || '/ws').replace(/\/+$/, '') || '/';
+const TRUST_PROXY = process.env.TRUST_PROXY !== 'false';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const ROSTER_FILE = path.join(DATA_DIR, 'roster.json');
 const MAX_PAYLOAD_BYTES = 16 * 1024;
 const AUTH_TIMEOUT_MS = 6000;
 const HEARTBEAT_INTERVAL_MS = 25000;
 const MAX_ROSTER_ENTRIES = 128;
+const MAX_AUTH_FAILURE_ENTRIES = 5000;
 
 // Server ONLY needs PET_AUTH_KEY (hex, 64 chars) so the raw passphrase never has to exist on the VPS.
 // Fallback to PET_PASSPHRASE is supported for quick local testing.
@@ -100,19 +102,27 @@ function loadRoster() {
   }
 }
 
+function saveRosterSync() {
+  if (rosterSaveTimer) {
+    clearTimeout(rosterSaveTimer);
+    rosterSaveTimer = null;
+  }
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmp = `${ROSTER_FILE}.tmp`;
+    const list = Array.from(roster.values());
+    fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf-8');
+    fs.renameSync(tmp, ROSTER_FILE);
+  } catch (err) {
+    console.error('[roster] Failed to save roster file:', err.message);
+  }
+}
+
 function scheduleRosterSave() {
   if (rosterSaveTimer) return;
   rosterSaveTimer = setTimeout(() => {
     rosterSaveTimer = null;
-    try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const tmp = `${ROSTER_FILE}.tmp`;
-      const list = Array.from(roster.values());
-      fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf-8');
-      fs.renameSync(tmp, ROSTER_FILE);
-    } catch (err) {
-      console.error('[roster] Failed to save roster file:', err.message);
-    }
+    saveRosterSync();
   }, 1500);
 }
 
@@ -177,12 +187,32 @@ function safeSend(ws, obj) {
 /** @type {Map<string, { count: number, resetAt: number }>} */
 const authFailures = new Map();
 
+function isLoopbackAddress(addr) {
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
 function getClientIp(req) {
-  const cfIp = req.headers['cf-connecting-ip'];
-  if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
-  return req.socket.remoteAddress || 'unknown';
+  const remoteAddr = req.socket.remoteAddress || 'unknown';
+  if (TRUST_PROXY && isLoopbackAddress(remoteAddr)) {
+    const cfIp = req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim().slice(0, 64);
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim().slice(0, 64);
+  }
+  return remoteAddr.slice(0, 64);
+}
+
+function pruneAuthFailures(now = Date.now()) {
+  for (const [ip, rec] of authFailures.entries()) {
+    if (now > rec.resetAt) {
+      authFailures.delete(ip);
+    }
+  }
+  while (authFailures.size > MAX_AUTH_FAILURE_ENTRIES) {
+    const oldest = authFailures.keys().next().value;
+    if (oldest === undefined) break;
+    authFailures.delete(oldest);
+  }
 }
 
 function isIpBlocked(ip) {
@@ -199,6 +229,9 @@ function recordAuthFailure(ip) {
   const now = Date.now();
   const rec = authFailures.get(ip);
   if (!rec || now > rec.resetAt) {
+    if (authFailures.size >= MAX_AUTH_FAILURE_ENTRIES) {
+      pruneAuthFailures(now);
+    }
     authFailures.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
   } else {
     rec.count += 1;
@@ -271,7 +304,7 @@ const wss = new WebSocketServer({
 });
 
 server.on('upgrade', (req, socket, head) => {
-  const urlPath = (req.url || '').split('?')[0];
+  const urlPath = (req.url || '').split('?')[0].replace(/\/+$/, '') || '/';
   if (urlPath !== WS_PATH) {
     socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
     socket.destroy();
@@ -365,9 +398,22 @@ wss.on('connection', (ws, _req, ip) => {
       }
 
       if (!existing && roster.size >= MAX_ROSTER_ENTRIES) {
-        safeSend(ws, { type: 'auth_error', reason: 'roster_full' });
-        ws.close(4008, 'Roster full');
-        return;
+        // Evict the oldest offline roster entry so reinstalled friends don't permanently exhaust slots
+        let oldestOfflineId = null;
+        let oldestSeen = Infinity;
+        for (const [id, entry] of roster.entries()) {
+          if (!onlineSessions.has(id) && entry.lastSeenAt < oldestSeen) {
+            oldestSeen = entry.lastSeenAt;
+            oldestOfflineId = id;
+          }
+        }
+        if (oldestOfflineId) {
+          roster.delete(oldestOfflineId);
+        } else {
+          safeSend(ws, { type: 'auth_error', reason: 'roster_full' });
+          ws.close(4008, 'Roster full');
+          return;
+        }
       }
 
       // Replace previous active socket for the same petId if any
@@ -427,7 +473,7 @@ wss.on('connection', (ws, _req, ip) => {
 
     if (msg.type === 'dm') {
       // Pure 1-to-1 ephemeral blind relay — NEVER stored!
-      const { to, msgId, fromEphemeralPub, iv, tag, ciphertext, sig } = msg;
+      const { to, toEphemeralPub, msgId, fromEphemeralPub, iv, tag, ciphertext, sig } = msg;
       if (
         typeof to !== 'string' ||
         typeof msgId !== 'string' ||
@@ -449,6 +495,16 @@ wss.on('connection', (ws, _req, ip) => {
       if (!targetSession || targetSession.ws.readyState !== WebSocket.OPEN) {
         // Strictly reject if recipient is offline — ZERO offline storage!
         safeSend(ws, { type: 'ack', msgId, status: 'offline' });
+        return;
+      }
+
+      // Detect stale recipient ephemeral key before forwarding so sender can re-encrypt cleanly
+      if (typeof toEphemeralPub === 'string' && toEphemeralPub !== targetSession.ephemeralPubKey) {
+        const latestPeer = buildPeerSnapshot(to);
+        if (latestPeer) {
+          safeSend(ws, { type: 'peer_update', peer: latestPeer });
+        }
+        safeSend(ws, { type: 'ack', msgId, status: 'stale_key' });
         return;
       }
 
@@ -489,8 +545,9 @@ wss.on('connection', (ws, _req, ip) => {
   });
 });
 
-// Heartbeat sweep to clean dead/sleeping clients
+// Heartbeat sweep to clean dead/sleeping clients and expired rate-limit records
 const heartbeatTimer = setInterval(() => {
+  pruneAuthFailures();
   for (const sess of onlineSessions.values()) {
     if (!sess.isAlive) {
       sess.ws.terminate();
@@ -508,6 +565,29 @@ const heartbeatTimer = setInterval(() => {
 server.on('close', () => {
   clearInterval(heartbeatTimer);
 });
+
+let shuttingDown = false;
+function handleShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[qq-pet-relay] Received ${signal}, flushing roster and shutting down...`);
+  clearInterval(heartbeatTimer);
+  for (const sess of onlineSessions.values()) {
+    const rec = roster.get(sess.petId);
+    if (rec) rec.lastSeenAt = Date.now();
+    try {
+      sess.ws.close(1001, 'Server restarting');
+    } catch {
+      // ignore
+    }
+  }
+  saveRosterSync();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+process.on('SIGINT', () => handleShutdown('SIGINT'));
 
 loadRoster();
 server.listen(PORT, HOST, () => {

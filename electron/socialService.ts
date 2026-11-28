@@ -19,6 +19,9 @@ const AUTH_HKDF_INFO = 'qq-pet-server-auth-v1';
 const ROSTER_HKDF_INFO = 'qq-pet-roster-enc-v1';
 const DM_HKDF_INFO = 'qq-pet-dm-v1';
 const HEARTBEAT_MS = 25000;
+const SEEN_MSG_TTL_MS = 15 * 60 * 1000;
+const MAX_SEEN_MSG_IDS = 2000;
+const MAX_MSG_CLOCK_SKEW_MS = 10 * 60 * 1000;
 
 interface EncryptedBox {
   iv: string;
@@ -136,12 +139,14 @@ export class E2EESocialService {
   private ws: WebSocket | null = null;
   private status: SocialConnectionStatus = 'disconnected';
   private errorMsg: string | undefined;
+  private lastAuthErrorReason: string | null = null;
   private manualDisconnect = false;
   private reconnectAttempts = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
 
   private peers = new Map<string, VerifiedPeer>();
+  private seenMsgIds = new Map<string, number>();
   private pendingConnect: {
     resolve: (res: { ok: boolean; error?: string }) => void;
     timer: NodeJS.Timeout;
@@ -149,7 +154,7 @@ export class E2EESocialService {
   private pendingAcks = new Map<
     string,
     {
-      resolve: (res: SocialSendResult) => void;
+      resolve: (res: SocialSendResult & { staleKey?: boolean }) => void;
       timer: NodeJS.Timeout;
     }
   >();
@@ -214,6 +219,8 @@ export class E2EESocialService {
     this.lastProfileDigest = JSON.stringify(this.currentProfile);
     this.manualDisconnect = false;
     this.errorMsg = undefined;
+    this.lastAuthErrorReason = null;
+    this.peers.clear();
     this.clearReconnectTimer();
 
     const url = config.serverUrl.trim();
@@ -240,9 +247,13 @@ export class E2EESocialService {
     this.reconnectAttempts = 0;
     return new Promise<{ ok: boolean; error?: string }>((resolve) => {
       const timer = setTimeout(() => {
+        this.cleanupSocket();
+        this.status = 'error';
+        this.errorMsg = 'Connection timed out. Please check the domain and network.';
+        this.emitState();
         this.resolvePendingConnect({
           ok: false,
-          error: 'Connection timed out. Please check the domain and network.',
+          error: this.errorMsg,
         });
       }, 9000);
       this.pendingConnect = { resolve, timer };
@@ -335,6 +346,7 @@ export class E2EESocialService {
     this.generateFreshEphemeral();
     this.status = 'connecting';
     this.errorMsg = undefined;
+    this.lastAuthErrorReason = null;
     this.emitState();
 
     let ws: WebSocket;
@@ -383,7 +395,9 @@ export class E2EESocialService {
       const reason = reasonBuf.toString('utf-8');
       if (code === 4003) {
         this.status = 'error';
-        this.errorMsg = 'Passphrase verification failed. Please double-check your passphrase.';
+        if (!this.lastAuthErrorReason || this.lastAuthErrorReason === 'bad_passphrase') {
+          this.errorMsg = 'Passphrase verification failed. Please double-check your passphrase.';
+        }
         this.emitState();
         this.resolvePendingConnect({ ok: false, error: this.errorMsg });
         return;
@@ -391,6 +405,13 @@ export class E2EESocialService {
       if (code === 4002) {
         this.status = 'error';
         this.errorMsg = 'This pet identity connected from another device.';
+        this.emitState();
+        this.resolvePendingConnect({ ok: false, error: this.errorMsg });
+        return;
+      }
+      if (code === 4008) {
+        this.status = 'error';
+        this.errorMsg = this.errorMsg || 'Server roster is full. Please contact the host.';
         this.emitState();
         this.resolvePendingConnect({ ok: false, error: this.errorMsg });
         return;
@@ -454,10 +475,16 @@ export class E2EESocialService {
     if (type === 'auth_error') {
       this.status = 'error';
       const reason = String(msg.reason || 'auth_failed');
-      this.errorMsg =
-        reason === 'bad_passphrase'
-          ? 'Incorrect passphrase rejected by server'
-          : `Auth failed: ${reason}`;
+      this.lastAuthErrorReason = reason;
+      if (reason === 'bad_passphrase') {
+        this.errorMsg = 'Incorrect passphrase rejected by server';
+      } else if (reason === 'identity_mismatch') {
+        this.errorMsg = 'Pet identity public key mismatch with server roster';
+      } else if (reason === 'roster_full') {
+        this.errorMsg = 'Server roster is full (all online slots occupied)';
+      } else {
+        this.errorMsg = `Auth failed: ${reason}`;
+      }
       this.emitState();
       this.resolvePendingConnect({ ok: false, error: this.errorMsg });
       return;
@@ -483,6 +510,16 @@ export class E2EESocialService {
       if (pending) {
         clearTimeout(pending.timer);
         this.pendingAcks.delete(msg.msgId);
+        if (msg.status === 'stale_key') {
+          pending.resolve({
+            ok: false,
+            msgId: msg.msgId,
+            status: 'error',
+            staleKey: true,
+            error: 'Friend reconnected — refreshing encryption key...',
+          });
+          return;
+        }
         const status = msg.status === 'delivered' ? 'delivered' : msg.status === 'offline' ? 'offline' : 'error';
         pending.resolve({
           ok: status === 'delivered',
@@ -565,7 +602,8 @@ export class E2EESocialService {
 
   private async sendDirectPayload(
     targetPetId: string,
-    payload: DirectPlainPayload
+    payload: DirectPlainPayload,
+    allowKeyRetry = true
   ): Promise<SocialSendResult> {
     if (this.status !== 'connected' || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return { ok: false, status: 'error', error: 'Not connected to the relay server' };
@@ -613,6 +651,7 @@ export class E2EESocialService {
     const frame = {
       type: 'dm',
       to: peer.petId,
+      toEphemeralPub: peer.ephemeralPubKey,
       msgId: payload.msgId,
       fromEphemeralPub: this.ephemeralPubB64,
       iv: ivB64,
@@ -621,7 +660,7 @@ export class E2EESocialService {
       sig: sigBuf.toString('base64'),
     };
 
-    return new Promise<SocialSendResult>((resolve) => {
+    const result = await new Promise<SocialSendResult & { staleKey?: boolean }>((resolve) => {
       const timer = setTimeout(() => {
         this.pendingAcks.delete(payload.msgId);
         resolve({ ok: false, msgId: payload.msgId, status: 'error', error: 'Send timed out' });
@@ -636,6 +675,42 @@ export class E2EESocialService {
         resolve({ ok: false, msgId: payload.msgId, status: 'error', error: 'Network send failed' });
       }
     });
+
+    if (result.staleKey && allowKeyRetry) {
+      // Server sends a fresh peer_update right before stale_key ack; wait briefly and retry once
+      await new Promise((r) => setTimeout(r, 150));
+      return this.sendDirectPayload(targetPetId, payload, false);
+    }
+
+    if (result.staleKey) {
+      return {
+        ok: false,
+        msgId: payload.msgId,
+        status: 'error',
+        error: 'Friend reconnected — please resend',
+      };
+    }
+
+    return result;
+  }
+
+  private recordSeenMessage(msgId: string): boolean {
+    const now = Date.now();
+    if (this.seenMsgIds.has(msgId)) return false;
+    if (this.seenMsgIds.size >= 500) {
+      for (const [id, seenAt] of this.seenMsgIds.entries()) {
+        if (now - seenAt > SEEN_MSG_TTL_MS) {
+          this.seenMsgIds.delete(id);
+        }
+      }
+    }
+    while (this.seenMsgIds.size >= MAX_SEEN_MSG_IDS) {
+      const oldest = this.seenMsgIds.keys().next().value;
+      if (oldest === undefined) break;
+      this.seenMsgIds.delete(oldest);
+    }
+    this.seenMsgIds.set(msgId, now);
+    return true;
   }
 
   private handleIncomingDm(msg: Record<string, unknown>): void {
@@ -650,6 +725,9 @@ export class E2EESocialService {
     if (!from || !msgId || !fromEphemeralPub || !ivB64 || !tagB64 || !ciphertextB64 || !sigB64) {
       return;
     }
+
+    // Reject replayed message IDs immediately
+    if (this.seenMsgIds.has(msgId)) return;
 
     const peer = this.peers.get(from);
     if (!peer || !peer.ephemeralPubKey) return;
@@ -685,7 +763,13 @@ export class E2EESocialService {
       const payload = JSON.parse(plainRaw) as DirectPlainPayload;
       if (!payload || payload.msgId !== msgId) return;
 
-      const ts = Number(payload.sentAt) || Date.now();
+      const sentAt = Number(payload.sentAt);
+      if (Number.isFinite(sentAt) && Math.abs(Date.now() - sentAt) > MAX_MSG_CLOCK_SKEW_MS) {
+        return;
+      }
+      if (!this.recordSeenMessage(msgId)) return;
+
+      const ts = Number.isFinite(sentAt) && sentAt > 0 ? sentAt : Date.now();
       let message: PeerMessage;
       let feedGift: FeedGiftPayload | undefined;
 

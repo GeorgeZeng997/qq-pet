@@ -22,7 +22,7 @@ const WINDOW_SIZES: Record<WindowMode, { width: number; height: number }> = {
   compact: { width: 280, height: 320 },
   visitor: { width: 460, height: 320 },
   expanded: { width: 690, height: 560 },
-  'expanded-visitor': { width: 850, height: 560 },
+  'expanded-visitor': { width: 870, height: 560 },
 };
 
 let mainWindow: BrowserWindow | null = null;
@@ -30,6 +30,32 @@ let tray: Tray | null = null;
 let socialService: E2EESocialService | null = null;
 let windowMode: WindowMode = 'compact';
 let isQuitting = false;
+let compactAnchor: { x: number; y: number } | null = null;
+let lastProgrammaticBounds: { x: number; y: number; ts: number } | null = null;
+let positionSaveTimer: NodeJS.Timeout | null = null;
+let pendingPositionSave = false;
+
+function flushWindowPositionSave(): void {
+  if (positionSaveTimer) {
+    clearTimeout(positionSaveTimer);
+    positionSaveTimer = null;
+  }
+  if (!pendingPositionSave || !compactAnchor) return;
+  pendingPositionSave = false;
+  const current = loadState();
+  current.windowPosition = { x: compactAnchor.x, y: compactAnchor.y };
+  saveState(current);
+}
+
+function scheduleWindowPositionSave(): void {
+  pendingPositionSave = true;
+  if (positionSaveTimer) {
+    clearTimeout(positionSaveTimer);
+  }
+  positionSaveTimer = setTimeout(() => {
+    flushWindowPositionSave();
+  }, 800);
+}
 
 function ensureSocialService(): E2EESocialService {
   if (socialService) return socialService;
@@ -133,19 +159,42 @@ function setWindowPositionSafe(x: number, y: number): void {
   );
 }
 
-function clampPositionToScreen(x: number, y: number, width: number, height: number) {
-  const display = screen.getDisplayNearestPoint({ x: toSafeInt(x), y: toSafeInt(y) });
+function clampPositionToScreen(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  keepFullyVisible = false
+) {
+  const display = screen.getDisplayNearestPoint({
+    x: toSafeInt(x + width / 2),
+    y: toSafeInt(y + height / 2),
+  });
   const area = display.workArea;
-  const clampedX = Math.min(Math.max(x, area.x - width + 120), area.x + area.width - 120);
-  const clampedY = Math.min(Math.max(y, area.y), area.y + area.height - 100);
-  return { x: toSafeInt(clampedX), y: toSafeInt(clampedY) };
+  if (keepFullyVisible) {
+    const maxX = Math.max(area.x, area.x + area.width - width);
+    const maxY = Math.max(area.y, area.y + area.height - height);
+    return {
+      x: toSafeInt(Math.min(Math.max(x, area.x), maxX)),
+      y: toSafeInt(Math.min(Math.max(y, area.y), maxY)),
+    };
+  }
+  const minX = area.x - 40;
+  const maxX = Math.max(minX, area.x + area.width - width + 40);
+  const minY = area.y;
+  const maxY = Math.max(minY, area.y + area.height - height + 20);
+  return {
+    x: toSafeInt(Math.min(Math.max(x, minX), maxX)),
+    y: toSafeInt(Math.min(Math.max(y, minY), maxY)),
+  };
 }
 
 function createWindow(): void {
   const saved = loadState();
   const compact = WINDOW_SIZES.compact;
   const pos = saved.windowPosition ?? getDefaultPosition(compact.width, compact.height);
-  const safePos = clampPositionToScreen(pos.x, pos.y, compact.width, compact.height);
+  const safePos = clampPositionToScreen(pos.x, pos.y, compact.width, compact.height, false);
+  compactAnchor = { x: safePos.x, y: safePos.y };
 
   mainWindow = new BrowserWindow({
     width: compact.width,
@@ -177,6 +226,9 @@ function createWindow(): void {
     if (saved.alwaysOnTop) {
       mainWindow?.setAlwaysOnTop(true, 'screen-saver');
     }
+    if (saved.onboardingCompleted) {
+      mainWindow?.setIgnoreMouseEvents(true, { forward: true });
+    }
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
@@ -194,11 +246,23 @@ function createWindow(): void {
   });
 
   mainWindow.on('moved', () => {
-    if (!mainWindow) return;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     const [x, y] = mainWindow.getPosition();
-    const current = loadState();
-    current.windowPosition = { x, y };
-    saveState(current);
+    if (
+      lastProgrammaticBounds &&
+      lastProgrammaticBounds.x === x &&
+      lastProgrammaticBounds.y === y &&
+      Date.now() - lastProgrammaticBounds.ts < 500
+    ) {
+      return;
+    }
+    const curSize = getTargetSize();
+    const compactSize = WINDOW_SIZES.compact;
+    compactAnchor = {
+      x: toSafeInt(x + (curSize.width - compactSize.width)),
+      y: toSafeInt(y + (curSize.height - compactSize.height)),
+    };
+    scheduleWindowPositionSave();
   });
 }
 
@@ -256,9 +320,20 @@ function setupTray(): void {
         label: 'Reset to Bottom-Right',
         click: () => {
           if (!mainWindow) return;
-          const { width, height } = getTargetSize();
-          const pos = getDefaultPosition(width, height);
-          setWindowPositionSafe(pos.x, pos.y);
+          const compactSize = WINDOW_SIZES.compact;
+          const curSize = getTargetSize();
+          const defaultCompact = getDefaultPosition(compactSize.width, compactSize.height);
+          compactAnchor = { x: defaultCompact.x, y: defaultCompact.y };
+          const targetPos = clampPositionToScreen(
+            defaultCompact.x + (compactSize.width - curSize.width),
+            defaultCompact.y + (compactSize.height - curSize.height),
+            curSize.width,
+            curSize.height,
+            windowMode !== 'compact'
+          );
+          lastProgrammaticBounds = { x: targetPos.x, y: targetPos.y, ts: Date.now() };
+          setWindowPositionSafe(targetPos.x, targetPos.y);
+          scheduleWindowPositionSave();
           mainWindow.show();
         },
       },
@@ -306,11 +381,12 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('state:save', (_event, state: AppState) => {
-    // Preserve main-process-managed identity so renderer cannot accidentally wipe it
+    // Preserve main-process-managed identity and live windowPosition so renderer ticks never clobber them
     const existing = loadState();
     const next: AppState = {
       ...state,
       socialIdentity: state.socialIdentity ?? existing.socialIdentity,
+      windowPosition: compactAnchor ?? existing.windowPosition,
     };
     saveState(next);
   });
@@ -354,16 +430,31 @@ function registerIpcHandlers(): void {
   const applyWindowMode = (nextMode: WindowMode) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (windowMode === nextMode) return;
+    const prevMode = windowMode;
+    const prevSize = WINDOW_SIZES[prevMode];
+    const compactSize = WINDOW_SIZES.compact;
+
+    if (!compactAnchor) {
+      const [curX, curY] = mainWindow.getPosition();
+      compactAnchor = {
+        x: toSafeInt(curX + (prevSize.width - compactSize.width)),
+        y: toSafeInt(curY + (prevSize.height - compactSize.height)),
+      };
+    }
+
     windowMode = nextMode;
-
-    const [curX, curY] = mainWindow.getPosition();
-    const [curW, curH] = mainWindow.getSize();
     const target = WINDOW_SIZES[nextMode];
+    const desiredX = compactAnchor.x + (compactSize.width - target.width);
+    const desiredY = compactAnchor.y + (compactSize.height - target.height);
+    const clamped = clampPositionToScreen(
+      desiredX,
+      desiredY,
+      target.width,
+      target.height,
+      nextMode !== 'compact'
+    );
 
-    const newX = curX + (curW - target.width);
-    const newY = curY + (curH - target.height);
-    const clamped = clampPositionToScreen(newX, newY, target.width, target.height);
-
+    lastProgrammaticBounds = { x: clamped.x, y: clamped.y, ts: Date.now() };
     mainWindow.setBounds(
       {
         x: clamped.x,
@@ -485,6 +576,7 @@ if (!gotSingleLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    flushWindowPositionSave();
     socialService?.disconnect();
   });
 

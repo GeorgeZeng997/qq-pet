@@ -1,4 +1,13 @@
-import { AccessoryId, AppState, DiaryEntry, FeedGiftPayload, PetStats } from './types';
+import { AccessoryId, AppState, DiaryEntry, FeedGiftPayload, PetActivity, PetStats } from './types';
+
+function isBusyActivity(activity: PetActivity): boolean {
+  return (
+    activity === 'working' ||
+    activity === 'studying' ||
+    activity === 'sleeping' ||
+    activity === 'pomodoro'
+  );
+}
 
 export const clampStat = (val: number): number => Math.max(0, Math.min(100, val));
 
@@ -387,6 +396,7 @@ export function applyTimeTick(
       diaryEntry = createDiaryEntry('🎓', `Completed "${label ?? 'Course'}" — feeling smarter already!`);
     } else if (finished === 'pomodoro') {
       const earned = rewardCoins || 80;
+      const gainedExp = rewardExp || 55;
       const res = addExpAndLevel(
         {
           ...next,
@@ -394,11 +404,13 @@ export function applyTimeTick(
           intelligence: next.intelligence + 3,
           mood: clampStat(next.mood + 12),
         },
-        rewardExp || 55
+        gainedExp
       );
       next = res.pet;
       leveledUp = res.leveledUp;
-      notice = `Pomodoro complete! Great focus — earned +${earned} coins & +55 EXP 🍅✨`;
+      notice = res.leveledUp
+        ? `Pomodoro complete! Earned +${earned} coins & reached Lv.${next.level}! 🍅🎉`
+        : `Pomodoro complete! Great focus — earned +${earned} coins & +${gainedExp} EXP 🍅✨`;
       diaryEntry = createDiaryEntry('🍅', `Finished a Pomodoro focus session together and earned ${earned} coins!`);
     } else if (finished === 'sleeping') {
       next.energy = clampStat(next.energy + 38);
@@ -483,6 +495,7 @@ export function useInventoryItem(pet: PetStats, item: ShopItem, now = Date.now()
       : item.id === 'soap'
         ? 'bathing'
         : 'playing';
+  const preserveTask = isBusyActivity(pet.activity);
 
   const base: PetStats = {
     ...pet,
@@ -491,8 +504,8 @@ export function useInventoryItem(pet: PetStats, item: ShopItem, now = Date.now()
     mood: clampStat(pet.mood + (item.mood ?? 0)),
     energy: clampStat(pet.energy + (item.energy ?? 0)),
     health: clampStat(pet.health + (item.health ?? 0)),
-    activity: nextActivity,
-    activityEndsAt: now + 4800,
+    activity: preserveTask ? pet.activity : nextActivity,
+    activityEndsAt: preserveTask ? pet.activityEndsAt : now + 4800,
     inventory: {
       ...pet.inventory,
       [item.id]: qty - 1,
@@ -556,12 +569,13 @@ export function buyOrToggleAccessory(pet: PetStats, acc: AccessoryItem): CareRes
 }
 
 export function quickBathe(pet: PetStats, now = Date.now()): CareResult {
+  const preserveTask = isBusyActivity(pet.activity);
   const base: PetStats = {
     ...pet,
     cleanliness: clampStat(pet.cleanliness + 40),
     mood: clampStat(pet.mood + 10),
-    activity: 'bathing',
-    activityEndsAt: now + 5000,
+    activity: preserveTask ? pet.activity : 'bathing',
+    activityEndsAt: preserveTask ? pet.activityEndsAt : now + 5000,
     lastTickAt: now,
   };
   const { pet: updated, leveledUp } = addExpAndLevel(base, 12);
@@ -600,6 +614,8 @@ export function startJob(pet: PetStats, job: JobDef, now = Date.now()): CareResu
       activityLabel: job.name,
       activityRewardCoins: job.rewardCoins,
       activityRewardExp: job.rewardExp,
+      activityRewardInt: undefined,
+      activityRewardCharm: undefined,
       activityEndsAt: now + job.durationSec * 1000,
       lastTickAt: now,
     },
@@ -623,6 +639,7 @@ export function startCourse(pet: PetStats, course: CourseDef, now = Date.now()):
       energy: clampStat(pet.energy - course.costEnergy),
       activity: 'studying',
       activityLabel: course.name,
+      activityRewardCoins: undefined,
       activityRewardExp: course.rewardExp,
       activityRewardInt: course.rewardInt,
       activityRewardCharm: course.rewardCharm,
@@ -640,6 +657,10 @@ export function startSleep(pet: PetStats, now = Date.now()): CareResult {
       ...pet,
       activity: 'sleeping',
       activityLabel: 'Taking a Nap',
+      activityRewardCoins: undefined,
+      activityRewardExp: undefined,
+      activityRewardInt: undefined,
+      activityRewardCharm: undefined,
       activityEndsAt: now + 15000,
       lastTickAt: now,
     },
@@ -658,6 +679,8 @@ export function startPomodoro(pet: PetStats, minutes: number, now = Date.now()):
       activityLabel: `Pomodoro (${minutes}m)`,
       activityRewardCoins: coins,
       activityRewardExp: exp,
+      activityRewardInt: undefined,
+      activityRewardCharm: undefined,
       activityEndsAt: now + minutes * 60 * 1000,
       lastTickAt: now,
     },
@@ -748,6 +771,7 @@ export function applyIncomingFeed(
   gift: FeedGiftPayload,
   now = Date.now()
 ): CareResult {
+  const preserveTask = isBusyActivity(pet.activity);
   const base: PetStats = {
     ...pet,
     hunger: clampStat(pet.hunger + (gift.hunger ?? 18)),
@@ -755,8 +779,8 @@ export function applyIncomingFeed(
     energy: clampStat(pet.energy + (gift.energy ?? 0)),
     cleanliness: clampStat(pet.cleanliness + (gift.cleanliness ?? 0)),
     health: clampStat(pet.health + (gift.health ?? 0)),
-    activity: 'eating',
-    activityEndsAt: now + 4800,
+    activity: preserveTask ? pet.activity : 'eating',
+    activityEndsAt: preserveTask ? pet.activityEndsAt : now + 4800,
     lastTickAt: now,
   };
   const { pet: updated, leveledUp } = addExpAndLevel(base, 10);

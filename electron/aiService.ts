@@ -66,10 +66,26 @@ function buildFallbackReply(req: AIChatRequest): string {
   return `Gotcha! "${userMessage.slice(0, 24)}${userMessage.length > 24 ? '...' : ''}" — right now I'm ${describeActivity(pet.activity, pet.activityLabel)}. (Tip: Add a DeepSeek / OpenAI API key in Settings for live AI chat ✨)`;
 }
 
+function isLocalBaseUrl(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl.trim());
+    return (
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '::1' ||
+      parsed.hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function requestAIChat(req: AIChatRequest): Promise<AIChatResponse> {
   const { ai, pet, history, userMessage, proactive } = req;
+  const hasApiKey = Boolean(ai.apiKey.trim());
+  const localEndpoint = isLocalBaseUrl(ai.baseUrl);
 
-  if (!ai.enabled || !ai.apiKey.trim()) {
+  if (!ai.enabled || (!hasApiKey && !localEndpoint)) {
     return {
       reply: buildFallbackReply(req),
       fromFallback: true,
@@ -102,25 +118,33 @@ export async function requestAIChat(req: AIChatRequest): Promise<AIChatResponse>
     ? '(System prompt: Based on your current stats and local time, proactively say hi, remind the user to hydrate/rest, or ask playfully for care in 1-2 short sentences.)'
     : userMessage;
 
+  // Avoid sending duplicate consecutive user messages if history already ends with this prompt
+  const lastHistory = recentMessages[recentMessages.length - 1];
+  const alreadyEndedWithPrompt =
+    !proactive && lastHistory && lastHistory.role === 'user' && lastHistory.content === promptMessage;
+  const conversationMessages = alreadyEndedWithPrompt
+    ? recentMessages
+    : [...recentMessages, { role: 'user' as const, content: promptMessage }];
+
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 25000);
 
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (hasApiKey) {
+      headers.Authorization = `Bearer ${ai.apiKey.trim()}`;
+    }
+
     const response = await fetch(endpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${ai.apiKey.trim()}`,
-      },
+      headers,
       body: JSON.stringify({
         model: ai.model.trim() || 'deepseek-chat',
         temperature: 0.85,
         max_tokens: 180,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          ...recentMessages,
-          { role: 'user', content: promptMessage },
-        ],
+        messages: [{ role: 'system', content: systemPrompt }, ...conversationMessages],
       }),
       signal: controller.signal,
     });

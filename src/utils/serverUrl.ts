@@ -22,9 +22,8 @@ export function normalizeServerUrl(raw: string): string {
 
   try {
     const parsed = new URL(candidate);
-    if (!parsed.pathname || parsed.pathname === '/') {
-      parsed.pathname = '/ws';
-    }
+    const trimmedPath = parsed.pathname.replace(/\/+$/, '');
+    parsed.pathname = trimmedPath || '/ws';
     return parsed.toString();
   } catch {
     return candidate;

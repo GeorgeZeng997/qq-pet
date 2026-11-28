@@ -82,17 +82,24 @@ export const App: React.FC = () => {
 
   const stateRef = useRef<AppState | null>(null);
   const socialSnapshotRef = useRef<SocialSnapshot>(socialSnapshot);
+  const visitorRef = useRef<VisitorState | null>(null);
   const drawerOpenRef = useRef(false);
   const activeTabRef = useRef<DrawerTab>('care');
   const selectedPeerRef = useRef<string | null>(null);
   const isHoveringRef = useRef(false);
   const speechTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const pendingSaveStateRef = useRef<AppState | null>(null);
   const singleClickTimerRef = useRef<number | null>(null);
   const visitorEnterTimerRef = useRef<number | null>(null);
   const visitorStayTimerRef = useRef<number | null>(null);
   const visitorLeaveTimerRef = useRef<number | null>(null);
   const visitorActivityTimerRef = useRef<number | null>(null);
+  const prevOverlayRef = useRef<{ drawer: boolean; menu: boolean; visitor: boolean }>({
+    drawer: false,
+    menu: false,
+    visitor: false,
+  });
   const dragStateRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -102,6 +109,7 @@ export const App: React.FC = () => {
 
   stateRef.current = state;
   socialSnapshotRef.current = socialSnapshot;
+  visitorRef.current = visitor;
   drawerOpenRef.current = drawerOpen;
   activeTabRef.current = activeTab;
   selectedPeerRef.current = selectedPeerId;
@@ -171,9 +179,15 @@ export const App: React.FC = () => {
         visitorActivityTimerRef.current = null;
       }
 
+      const alreadyHere = Boolean(
+        visitorRef.current &&
+          visitorRef.current.peerId === peerId &&
+          visitorRef.current.phase === 'visiting'
+      );
+
       setVisitor((prev) => {
-        const alreadyHere = prev && prev.peerId === peerId && prev.phase === 'visiting';
-        if (alreadyHere) {
+        const isAlreadyVisiting = prev && prev.peerId === peerId && prev.phase === 'visiting';
+        if (isAlreadyVisiting) {
           return {
             ...prev,
             name: profile.name,
@@ -199,18 +213,20 @@ export const App: React.FC = () => {
         };
       });
 
-      visitorEnterTimerRef.current = window.setTimeout(() => {
-        visitorEnterTimerRef.current = null;
-        setVisitor((prev) => {
-          if (!prev || prev.peerId !== peerId) return prev;
-          return {
-            ...prev,
-            phase: 'visiting',
-            activity: opts?.playBurst ? 'playing' : 'idle',
-            burstKey: opts?.playBurst ? prev.burstKey + 1 : prev.burstKey,
-          };
-        });
-      }, 1050);
+      if (!alreadyHere) {
+        visitorEnterTimerRef.current = window.setTimeout(() => {
+          visitorEnterTimerRef.current = null;
+          setVisitor((prev) => {
+            if (!prev || prev.peerId !== peerId) return prev;
+            return {
+              ...prev,
+              phase: 'visiting',
+              activity: opts?.playBurst ? 'playing' : 'idle',
+              burstKey: opts?.playBurst ? prev.burstKey + 1 : prev.burstKey,
+            };
+          });
+        }, 1050);
+      }
 
       if (opts?.playBurst) {
         visitorActivityTimerRef.current = window.setTimeout(() => {
@@ -238,18 +254,42 @@ export const App: React.FC = () => {
     }, durationMs);
   }, []);
 
-  const persistState = useCallback((next: AppState) => {
+  const flushPersistState = useCallback(() => {
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
     }
-    saveTimerRef.current = window.setTimeout(() => {
-      if (window.qqPetAPI) {
-        window.qqPetAPI.saveState(next);
-      } else {
-        saveBrowserFallbackState(next);
-      }
-    }, 300);
+    const pending = pendingSaveStateRef.current;
+    if (!pending) return;
+    pendingSaveStateRef.current = null;
+    if (window.qqPetAPI) {
+      window.qqPetAPI.saveState(pending);
+    } else {
+      saveBrowserFallbackState(pending);
+    }
   }, []);
+
+  const persistState = useCallback(
+    (next: AppState) => {
+      pendingSaveStateRef.current = next;
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      saveTimerRef.current = window.setTimeout(() => {
+        flushPersistState();
+      }, 300);
+    },
+    [flushPersistState]
+  );
+
+  useEffect(() => {
+    const onBeforeUnload = () => flushPersistState();
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      flushPersistState();
+    };
+  }, [flushPersistState]);
 
   const updateState = useCallback(
     (updater: (prev: AppState) => AppState) => {
@@ -373,15 +413,17 @@ export const App: React.FC = () => {
         selectedPeerRef.current === msg.peerId;
 
       if (msg.kind === 'poke') {
-        const res = applyIncomingPoke(cur.pet, event.peerName);
-        updateState((prev) => ({
-          ...prev,
-          pet: res.pet,
-          peerChats: {
-            ...prev.peerChats,
-            [msg.peerId]: [...(prev.peerChats[msg.peerId] ?? []), msg].slice(-200),
-          },
-        }));
+        updateState((prev) => {
+          const res = applyIncomingPoke(prev.pet, event.peerName);
+          return {
+            ...prev,
+            pet: res.pet,
+            peerChats: {
+              ...prev.peerChats,
+              [msg.peerId]: [...(prev.peerChats[msg.peerId] ?? []), msg].slice(-200),
+            },
+          };
+        });
         setBurstKey((k) => k + 1);
         playSound('pet', cur.soundEnabled);
         if (cur.social.bubbleNotify) {
@@ -390,35 +432,36 @@ export const App: React.FC = () => {
             stayMs: 10000,
           });
           showBubble('Hehe! Stop poking my belly~ (Mood +4)', 6500, msg.peerId);
-        } else {
-          showBubble(res.message, 6500, msg.peerId);
         }
       } else if (msg.kind === 'feed' && event.feedGift) {
-        const res = applyIncomingFeed(cur.pet, event.peerName, event.feedGift);
-        updateState((prev) => ({
-          ...prev,
-          pet: res.pet,
-          diary: res.diaryText
-            ? [...prev.diary, createDiaryEntry(res.diaryIcon ?? '🎁', res.diaryText)].slice(-60)
-            : prev.diary,
-          peerChats: {
-            ...prev.peerChats,
-            [msg.peerId]: [...(prev.peerChats[msg.peerId] ?? []), msg].slice(-200),
-          },
-        }));
+        const gift = event.feedGift;
+        let didLevelUp = false;
+        updateState((prev) => {
+          const res = applyIncomingFeed(prev.pet, event.peerName, gift);
+          if (res.leveledUp) didLevelUp = true;
+          return {
+            ...prev,
+            pet: res.pet,
+            diary: res.diaryText
+              ? [...prev.diary, createDiaryEntry(res.diaryIcon ?? '🎁', res.diaryText)].slice(-60)
+              : prev.diary,
+            peerChats: {
+              ...prev.peerChats,
+              [msg.peerId]: [...(prev.peerChats[msg.peerId] ?? []), msg].slice(-200),
+            },
+          };
+        });
         setBurstKey((k) => k + 1);
-        playSound(res.leveledUp ? 'levelup' : 'eat', cur.soundEnabled);
+        playSound(didLevelUp ? 'levelup' : 'eat', cur.soundEnabled);
         playClassicClip(1, cur.soundEnabled);
         if (cur.social.bubbleNotify) {
           summonVisitor(
             msg.peerId,
             event.peerName,
-            `${event.feedGift.itemEmoji} Brought you ${event.feedGift.itemName}!`,
+            `${gift.itemEmoji} Brought you ${gift.itemName}!`,
             { playBurst: true, stayMs: 11000 }
           );
           showBubble(`Nom nom~ Thanks ${event.peerName}! So tasty ✨`, 7000, msg.peerId);
-        } else {
-          showBubble(res.message, 8000, msg.peerId);
         }
       } else {
         updateState((prev) => ({
@@ -564,13 +607,23 @@ export const App: React.FC = () => {
     window.qqPetAPI.setWindowMode(mode);
   }, [hasDrawer, hasVisitor]);
 
-  // Click-through handling
+  // Click-through handling: restore click-through reliably when drawer/menu/visitor unmounts
   useEffect(() => {
+    const prev = prevOverlayRef.current;
+    const closedSomething =
+      (prev.drawer && !hasDrawer) ||
+      (prev.menu && !contextMenuOpen) ||
+      (prev.visitor && !hasVisitor);
+    prevOverlayRef.current = { drawer: hasDrawer, menu: contextMenuOpen, visitor: hasVisitor };
+
     if (!window.qqPetAPI) return;
     if (hasDrawer || contextMenuOpen) {
       window.qqPetAPI.setIgnoreMouseEvents(false);
+    } else if (closedSomething || (!isHoveringRef.current && !dragStateRef.current.active)) {
+      isHoveringRef.current = false;
+      window.qqPetAPI.setIgnoreMouseEvents(true);
     }
-  }, [hasDrawer, contextMenuOpen]);
+  }, [hasDrawer, contextMenuOpen, hasVisitor]);
 
   const handleInteractiveEnter = useCallback(() => {
     isHoveringRef.current = true;
@@ -593,7 +646,7 @@ export const App: React.FC = () => {
       setIsSendingAI(true);
       setAiNotice(null);
 
-      let nextHistory = current.chatHistory;
+      const priorHistory = current.chatHistory;
       if (!proactive) {
         const userEntry: ChatMessage = {
           id: `u-${Date.now()}`,
@@ -601,8 +654,10 @@ export const App: React.FC = () => {
           content: userMessage,
           timestamp: Date.now(),
         };
-        nextHistory = [...current.chatHistory, userEntry].slice(-40);
-        updateState((prev) => ({ ...prev, chatHistory: nextHistory }));
+        updateState((prev) => ({
+          ...prev,
+          chatHistory: [...prev.chatHistory, userEntry].slice(-40),
+        }));
       }
 
       try {
@@ -611,7 +666,7 @@ export const App: React.FC = () => {
               userMessage,
               pet: current.pet,
               ai: current.ai,
-              history: nextHistory,
+              history: priorHistory,
               proactive,
             })
           : {
@@ -707,15 +762,16 @@ export const App: React.FC = () => {
     }
   };
 
-  // Drag & drop .swf files onto penguin
+  // Drag & drop .swf files onto penguin (uses Electron 32+ webUtils.getPathForFile)
   const handleDropSwf = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     const files = Array.from(e.dataTransfer.files);
     const swfFile = files.find((f) => f.name.toLowerCase().endsWith('.swf')) as
       | (File & { path?: string })
       | undefined;
-    if (!swfFile?.path) return;
-    const filePath = swfFile.path;
+    if (!swfFile) return;
+    const filePath = window.qqPetAPI?.getPathForFile(swfFile) || swfFile.path;
+    if (!filePath) return;
     updateState((prev) => {
       const exists = prev.swfLibrary.some((item) => item.filePath === filePath);
       return {
@@ -872,6 +928,7 @@ export const App: React.FC = () => {
 
   const handleResetPet = () => {
     const fresh = createBrowserDefaultState();
+    window.qqPetAPI?.setAlwaysOnTop(true);
     updateState((prev) => ({
       ...fresh,
       ai: prev.ai,
@@ -1053,30 +1110,35 @@ export const App: React.FC = () => {
         return;
       }
 
-      updateState((prev) => ({
-        ...prev,
-        pet: spend.pet,
-        peerChats: {
-          ...prev.peerChats,
-          [peerId]: [
-            ...(prev.peerChats[peerId] ?? []),
-            {
-              id: res.msgId ?? `feed-${Date.now()}`,
-              peerId,
-              direction: 'out',
-              kind: 'feed',
-              text: `${item.emoji} You treated ${peerName} to ${item.name} (${
-                spend.usedBackpack ? 'from bag' : `-${item.cost} coins`
-              })`,
-              itemId: item.id,
-              itemName: item.name,
-              itemEmoji: item.emoji,
-              timestamp: Date.now(),
-              status: 'delivered',
-            } as PeerMessage,
-          ].slice(-200),
-        },
-      }));
+      updateState((prev) => {
+        const latestSpend = spendForFriendFeed(prev.pet, item);
+        const nextPet = latestSpend.ok ? latestSpend.pet : prev.pet;
+        const usedBag = latestSpend.ok ? latestSpend.usedBackpack : spend.usedBackpack;
+        return {
+          ...prev,
+          pet: nextPet,
+          peerChats: {
+            ...prev.peerChats,
+            [peerId]: [
+              ...(prev.peerChats[peerId] ?? []),
+              {
+                id: res.msgId ?? `feed-${Date.now()}`,
+                peerId,
+                direction: 'out',
+                kind: 'feed',
+                text: `${item.emoji} You treated ${peerName} to ${item.name} (${
+                  usedBag ? 'from bag' : `-${item.cost} coins`
+                })`,
+                itemId: item.id,
+                itemName: item.name,
+                itemEmoji: item.emoji,
+                timestamp: Date.now(),
+                status: 'delivered',
+              } as PeerMessage,
+            ].slice(-200),
+          },
+        };
+      });
       playSound('coin', cur.soundEnabled);
       showBubble(`${item.emoji} Have some ${item.name}, ${peerName}!`, 5000, peerId);
       if (cur.social.bubbleNotify) {
@@ -1106,7 +1168,7 @@ export const App: React.FC = () => {
 
   return (
     <div
-      className={`app-shell ${drawerOpen ? 'expanded' : 'compact'}`}
+      className={`app-shell ${hasDrawer ? 'expanded' : 'compact'}`}
       onDragOver={(e) => e.preventDefault()}
       onDrop={handleDropSwf}
     >
@@ -1174,6 +1236,7 @@ export const App: React.FC = () => {
 
       {visitor && (
         <div
+          key={visitor.peerId}
           className={`visitor-column phase-${visitor.phase}`}
           onMouseEnter={handleInteractiveEnter}
           onMouseLeave={handleInteractiveLeave}

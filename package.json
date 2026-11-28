@@ -50,7 +50,7 @@
     }
   },
   "dependencies": {
-    "@ruffle-rs/ruffle": "latest",
+    "@ruffle-rs/ruffle": "^0.8.0",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import {
   AIChatRequest,
   AIChatResponse,
@@ -36,6 +36,7 @@ export interface ElectronAPI {
   aiChat: (req: AIChatRequest) => Promise<AIChatResponse>;
   pickSwfFile: () => Promise<{ name: string; filePath: string } | null>;
   readSwfFile: (filePath: string) => Promise<Uint8Array | null>;
+  getPathForFile: (file: File) => string;
   onTrayAction: (callback: (action: string) => void) => () => void;
   // E2EE 1-to-1 Social APIs
   socialGetSnapshot: () => Promise<SocialSnapshot>;
@@ -67,6 +68,13 @@ const api: ElectronAPI = {
     const buf = (await ipcRenderer.invoke('swf:read-file', filePath)) as Buffer | null;
     if (!buf) return null;
     return new Uint8Array(buf);
+  },
+  getPathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return '';
+    }
   },
   onTrayAction: (callback) => {
     const listener = (_event: Electron.IpcRendererEvent, action: string) => callback(action);

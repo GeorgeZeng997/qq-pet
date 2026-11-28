@@ -110,6 +110,20 @@ const QUICK_TOPICS = [
   'How are you feeling?',
 ];
 
+function isLocalEndpointUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url.trim());
+    return (
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '::1' ||
+      parsed.hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export const DrawerPanel: React.FC<DrawerPanelProps> = ({
   tab,
   onChangeTab,
@@ -158,8 +172,28 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
   const [nameDraft, setNameDraft] = useState(pet.name);
   const [aiDraft, setAiDraft] = useState<AIConfig>(ai);
   const [savedTip, setSavedTip] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [playingGame, setPlayingGame] = useState<BundledSwfGame | null>(null);
+  const [arcadeReadyIn, setArcadeReadyIn] = useState(0);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!playingGame) {
+      setArcadeReadyIn(0);
+      return;
+    }
+    setArcadeReadyIn(10);
+    const id = window.setInterval(() => {
+      setArcadeReadyIn((sec) => (sec <= 1 ? 0 : sec - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [playingGame]);
+
+  useEffect(() => {
+    if (!confirmReset) return;
+    const id = window.setTimeout(() => setConfirmReset(false), 4000);
+    return () => window.clearTimeout(id);
+  }, [confirmReset]);
 
   useEffect(() => {
     setNameDraft(pet.name);
@@ -532,12 +566,13 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                     <button
                       type="button"
                       className="primary-btn"
+                      disabled={arcadeReadyIn > 0}
                       onClick={() => {
                         onFinishMiniGame(playingGame);
                         setPlayingGame(null);
                       }}
                     >
-                      Claim +25 Coins
+                      {arcadeReadyIn > 0 ? `Play ${arcadeReadyIn}s...` : 'Claim +25 Coins'}
                     </button>
                     <button
                       type="button"
@@ -641,7 +676,7 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
           <div className="chat-section">
             <div className="chat-toolbar">
               <span className="chat-mode-badge">
-                {ai.enabled && ai.apiKey.trim()
+                {ai.enabled && (ai.apiKey.trim() || isLocalEndpointUrl(ai.baseUrl))
                   ? `AI Ready · ${ai.model}`
                   : 'Offline Playful Mode (add API key in Config)'}
               </span>
@@ -875,8 +910,20 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
               <button type="button" className="mini-btn" onClick={onOpenDataDir}>
                 <FolderOpen size={13} /> Save Dir
               </button>
-              <button type="button" className="mini-btn danger" onClick={onResetPet}>
-                <RotateCcw size={13} /> Reset
+              <button
+                type="button"
+                className="mini-btn danger"
+                onClick={() => {
+                  if (!confirmReset) {
+                    setConfirmReset(true);
+                    return;
+                  }
+                  setConfirmReset(false);
+                  onResetPet();
+                }}
+                title={confirmReset ? 'Click again to confirm full pet reset' : 'Reset pet progress'}
+              >
+                <RotateCcw size={13} /> {confirmReset ? 'Confirm?' : 'Reset'}
               </button>
             </div>
           </div>

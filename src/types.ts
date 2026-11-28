@@ -212,6 +212,7 @@ export interface ElectronAPI {
   aiChat: (req: AIChatRequest) => Promise<AIChatResponse>;
   pickSwfFile: () => Promise<{ name: string; filePath: string } | null>;
   readSwfFile: (filePath: string) => Promise<Uint8Array | null>;
+  getPathForFile: (file: File) => string;
   onTrayAction: (callback: (action: string) => void) => () => void;
   socialGetSnapshot: () => Promise<SocialSnapshot>;
   socialConnect: (config: SocialConfig, pet: PetStats) => Promise<{ ok: boolean; error?: string }>;

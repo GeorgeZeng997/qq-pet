@@ -16,12 +16,22 @@ function ensureRuffleLoaded(): Promise<void> {
   if (window.RufflePlayer?.newest) return Promise.resolve();
   if (!ruffleLoadedPromise) {
     ruffleLoadedPromise = new Promise<void>((resolve, reject) => {
+      const fail = (msg: string, scriptEl?: HTMLScriptElement) => {
+        ruffleLoadedPromise = null;
+        if (scriptEl && scriptEl.parentNode) {
+          scriptEl.parentNode.removeChild(scriptEl);
+        }
+        reject(new Error(msg));
+      };
+
       const existing = document.querySelector<HTMLScriptElement>('script[data-ruffle-runtime]');
       if (existing) {
         existing.addEventListener('load', () => resolve(), { once: true });
-        existing.addEventListener('error', () => reject(new Error('Failed to load Ruffle runtime script')), {
-          once: true,
-        });
+        existing.addEventListener(
+          'error',
+          () => fail('Failed to load Ruffle runtime script', existing),
+          { once: true }
+        );
         return;
       }
 
@@ -36,7 +46,7 @@ function ensureRuffleLoaded(): Promise<void> {
       script.dataset.ruffleRuntime = 'true';
       script.async = true;
       script.onload = () => resolve();
-      script.onerror = () => reject(new Error('Unable to load ./ruffle/ruffle.js'));
+      script.onerror = () => fail('Unable to load ./ruffle/ruffle.js', script);
       document.head.appendChild(script);
     });
   }
