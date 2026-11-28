@@ -1,0 +1,11 @@
+node_modules/
+dist/
+dist-electron/
+public/ruffle/
+release/
+server/data/
+*.log
+*.tmp
+.DS_Store
+.env
+.env.local

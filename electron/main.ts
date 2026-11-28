@@ -1,0 +1,462 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  screen,
+  shell,
+  Tray,
+} from 'electron';
+import { requestAIChat } from './aiService';
+import { createSocialIdentity, E2EESocialService } from './socialService';
+import { getStateFilePath, loadState, saveState } from './storage';
+import { AIChatRequest, AppState, FeedGiftPayload, PetStats, SocialConfig } from './types';
+
+const COMPACT_SIZE = { width: 320, height: 380 };
+const EXPANDED_SIZE = { width: 700, height: 560 };
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let socialService: E2EESocialService | null = null;
+let isExpanded = false;
+let isQuitting = false;
+
+function ensureSocialService(): E2EESocialService {
+  if (socialService) return socialService;
+
+  const saved = loadState();
+  let identity = saved.socialIdentity;
+  if (!identity || !identity.petId || !identity.identityPubKey || !identity.identityPrivKey) {
+    identity = createSocialIdentity();
+    saved.socialIdentity = identity;
+    saveState(saved);
+  }
+
+  socialService = new E2EESocialService(identity, {
+    onStateChange: (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('social:state', snapshot);
+      }
+    },
+    onIncoming: (event) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('social:incoming', event);
+      }
+    },
+  });
+
+  if (saved.social.autoConnect && saved.social.passphrase.trim() && saved.social.serverUrl.trim()) {
+    socialService.connect(saved.social, saved.pet);
+  }
+
+  return socialService;
+}
+
+function createPenguinTrayIcon(): Electron.NativeImage {
+  const size = 16;
+  const buffer = Buffer.alloc(size * size * 4);
+
+  const setPixel = (x: number, y: number, r: number, g: number, b: number, a = 255) => {
+    if (x < 0 || x >= size || y < 0 || y >= size) return;
+    const idx = (y * size + x) * 4;
+    buffer[idx] = b;
+    buffer[idx + 1] = g;
+    buffer[idx + 2] = r;
+    buffer[idx + 3] = a;
+  };
+
+  for (let y = 1; y < 15; y++) {
+    for (let x = 2; x < 14; x++) {
+      const dx = (x - 7.5) / 5.5;
+      const dy = (y - 8) / 6.5;
+      if (dx * dx + dy * dy <= 1) {
+        setPixel(x, y, 28, 34, 48, 255);
+      }
+      const bx = (x - 7.5) / 3.4;
+      const by = (y - 9.8) / 4.0;
+      if (bx * bx + by * by <= 1) {
+        setPixel(x, y, 248, 250, 252, 255);
+      }
+    }
+  }
+  for (let x = 4; x <= 11; x++) {
+    setPixel(x, 7, 239, 68, 68, 255);
+    setPixel(x, 8, 220, 38, 38, 255);
+  }
+  setPixel(6, 5, 255, 255, 255, 255);
+  setPixel(9, 5, 255, 255, 255, 255);
+  setPixel(7, 6, 251, 191, 36, 255);
+  setPixel(8, 6, 251, 191, 36, 255);
+
+  return nativeImage.createFromBitmap(buffer, { width: size, height: size });
+}
+
+function getDefaultPosition(width: number, height: number): { x: number; y: number } {
+  const { workArea } = screen.getPrimaryDisplay();
+  return {
+    x: workArea.x + workArea.width - width - 32,
+    y: workArea.y + workArea.height - height - 20,
+  };
+}
+
+function toSafeInt(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  const rounded = Math.round(n);
+  return rounded === 0 ? 0 : rounded;
+}
+
+function getTargetSize() {
+  return isExpanded ? EXPANDED_SIZE : COMPACT_SIZE;
+}
+
+function setWindowPositionSafe(x: number, y: number): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const { width, height } = getTargetSize();
+  mainWindow.setBounds(
+    {
+      x: toSafeInt(x),
+      y: toSafeInt(y),
+      width,
+      height,
+    },
+    false
+  );
+}
+
+function clampPositionToScreen(x: number, y: number, width: number, height: number) {
+  const display = screen.getDisplayNearestPoint({ x: toSafeInt(x), y: toSafeInt(y) });
+  const area = display.workArea;
+  const clampedX = Math.min(Math.max(x, area.x - width + 120), area.x + area.width - 120);
+  const clampedY = Math.min(Math.max(y, area.y), area.y + area.height - 100);
+  return { x: toSafeInt(clampedX), y: toSafeInt(clampedY) };
+}
+
+function createWindow(): void {
+  const saved = loadState();
+  const pos = saved.windowPosition ?? getDefaultPosition(COMPACT_SIZE.width, COMPACT_SIZE.height);
+  const safePos = clampPositionToScreen(pos.x, pos.y, COMPACT_SIZE.width, COMPACT_SIZE.height);
+
+  mainWindow = new BrowserWindow({
+    width: COMPACT_SIZE.width,
+    height: COMPACT_SIZE.height,
+    x: safePos.x,
+    y: safePos.y,
+    transparent: true,
+    frame: false,
+    resizable: false,
+    hasShadow: false,
+    skipTaskbar: false,
+    alwaysOnTop: saved.alwaysOnTop,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  if (saved.alwaysOnTop) {
+    mainWindow.setAlwaysOnTop(true, 'screen-saver');
+  }
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+    if (saved.alwaysOnTop) {
+      mainWindow?.setAlwaysOnTop(true, 'screen-saver');
+    }
+  });
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) {
+    mainWindow.loadURL(devUrl);
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+  }
+
+  mainWindow.on('close', (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
+
+  mainWindow.on('moved', () => {
+    if (!mainWindow) return;
+    const [x, y] = mainWindow.getPosition();
+    const current = loadState();
+    current.windowPosition = { x, y };
+    saveState(current);
+  });
+}
+
+function setupTray(): void {
+  tray = new Tray(createPenguinTrayIcon());
+  tray.setToolTip('QQ Pet · Desktop Revival');
+
+  const buildMenu = () => {
+    const onTop = mainWindow?.isAlwaysOnTop() ?? true;
+    return Menu.buildFromTemplate([
+      {
+        label: 'Show / Focus Penguin',
+        click: () => {
+          mainWindow?.show();
+          mainWindow?.focus();
+        },
+      },
+      {
+        label: 'Always on Top',
+        type: 'checkbox',
+        checked: onTop,
+        click: (item) => {
+          mainWindow?.setAlwaysOnTop(item.checked, 'screen-saver');
+          const s = loadState();
+          s.alwaysOnTop = item.checked;
+          saveState(s);
+          mainWindow?.webContents.send('tray:action', item.checked ? 'pin-on' : 'pin-off');
+        },
+      },
+      {
+        label: 'Toggle Desktop Walk',
+        click: () => {
+          mainWindow?.show();
+          mainWindow?.webContents.send('tray:action', 'toggle-walk');
+        },
+      },
+      {
+        label: 'Reset to Bottom-Right',
+        click: () => {
+          if (!mainWindow) return;
+          const { width, height } = getTargetSize();
+          const pos = getDefaultPosition(width, height);
+          setWindowPositionSafe(pos.x, pos.y);
+          mainWindow.show();
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Open Save Data Folder',
+        click: () => {
+          shell.showItemInFolder(getStateFilePath());
+        },
+      },
+      {
+        label: 'Quit QQ Pet',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]);
+  };
+
+  tray.setContextMenu(buildMenu());
+  tray.on('click', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isVisible()) {
+      mainWindow.focus();
+    } else {
+      mainWindow.show();
+    }
+  });
+  tray.on('right-click', () => {
+    tray?.setContextMenu(buildMenu());
+    tray?.popUpContextMenu();
+  });
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('state:load', () => {
+    const svc = ensureSocialService();
+    const state = loadState();
+    if (!state.socialIdentity) {
+      state.socialIdentity = svc.getIdentity();
+      saveState(state);
+    }
+    return state;
+  });
+
+  ipcMain.handle('state:save', (_event, state: AppState) => {
+    // Preserve main-process-managed identity so renderer cannot accidentally wipe it
+    const existing = loadState();
+    const next: AppState = {
+      ...state,
+      socialIdentity: state.socialIdentity ?? existing.socialIdentity,
+    };
+    saveState(next);
+  });
+
+  ipcMain.on('window:ignore-mouse', (_event, ignore: boolean) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.setIgnoreMouseEvents(ignore, { forward: true });
+  });
+
+  ipcMain.on('window:move-by', (_event, payload: { dx?: number; dy?: number } | null) => {
+    if (!mainWindow || mainWindow.isDestroyed() || !payload) return;
+    const dx = Number(payload.dx);
+    const dy = Number(payload.dy);
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    const [x, y] = mainWindow.getPosition();
+    setWindowPositionSafe(x + dx, y + dy);
+  });
+
+  ipcMain.on('window:set-position', (_event, payload: { x?: number; y?: number } | null) => {
+    if (!mainWindow || mainWindow.isDestroyed() || !payload) return;
+    const x = Number(payload.x);
+    const y = Number(payload.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    setWindowPositionSafe(x, y);
+  });
+
+  ipcMain.handle('window:get-metrics', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
+    const [x, y] = mainWindow.getPosition();
+    const [width, height] = mainWindow.getSize();
+    const display = screen.getDisplayNearestPoint({ x, y });
+    return {
+      x,
+      y,
+      width,
+      height,
+      workArea: display.workArea,
+    };
+  });
+
+  ipcMain.handle('window:set-expanded', (_event, expanded: boolean) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (isExpanded === expanded) return;
+    isExpanded = expanded;
+
+    const [curX, curY] = mainWindow.getPosition();
+    const [curW, curH] = mainWindow.getSize();
+    const target = expanded ? EXPANDED_SIZE : COMPACT_SIZE;
+
+    const newX = curX + (curW - target.width);
+    const newY = curY + (curH - target.height);
+    const clamped = clampPositionToScreen(newX, newY, target.width, target.height);
+
+    mainWindow.setBounds(
+      {
+        x: clamped.x,
+        y: clamped.y,
+        width: target.width,
+        height: target.height,
+      },
+      false
+    );
+  });
+
+  ipcMain.handle('window:set-always-on-top', (_event, value: boolean) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.setAlwaysOnTop(value, 'screen-saver');
+  });
+
+  ipcMain.on('window:hide', () => {
+    mainWindow?.hide();
+  });
+
+  ipcMain.handle('app:open-data-dir', () => {
+    shell.showItemInFolder(getStateFilePath());
+  });
+
+  ipcMain.handle('ai:chat', (_event, req: AIChatRequest) => requestAIChat(req));
+
+  ipcMain.handle('swf:pick-file', async () => {
+    if (!mainWindow) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Classic Flash (.swf) Asset',
+      filters: [{ name: 'Flash Animation (*.swf)', extensions: ['swf'] }],
+      properties: ['openFile'],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return null;
+    }
+    const filePath = result.filePaths[0];
+    return {
+      name: path.basename(filePath),
+      filePath,
+    };
+  });
+
+  ipcMain.handle('swf:read-file', (_event, filePath: string) => {
+    try {
+      if (!filePath || !fs.existsSync(filePath)) return null;
+      return fs.readFileSync(filePath);
+    } catch (err) {
+      console.error('[swf] Failed to read SWF file:', err);
+      return null;
+    }
+  });
+
+  // --- E2EE Social IPC ---
+  ipcMain.handle('social:get-snapshot', () => ensureSocialService().getSnapshot());
+
+  ipcMain.handle(
+    'social:connect',
+    (_event, payload: { config: SocialConfig; pet: PetStats }) => {
+      return ensureSocialService().connect(payload.config, payload.pet);
+    }
+  );
+
+  ipcMain.handle('social:disconnect', () => {
+    ensureSocialService().disconnect();
+  });
+
+  ipcMain.on('social:update-profile', (_event, pet: PetStats) => {
+    ensureSocialService().updateProfile(pet);
+  });
+
+  ipcMain.handle(
+    'social:send-text',
+    (_event, payload: { targetPetId: string; text: string }) => {
+      return ensureSocialService().sendText(payload.targetPetId, payload.text);
+    }
+  );
+
+  ipcMain.handle('social:send-poke', (_event, payload: { targetPetId: string }) => {
+    return ensureSocialService().sendPoke(payload.targetPetId);
+  });
+
+  ipcMain.handle(
+    'social:send-feed',
+    (_event, payload: { targetPetId: string; gift: FeedGiftPayload }) => {
+      return ensureSocialService().sendFeed(payload.targetPetId, payload.gift);
+    }
+  );
+}
+
+const gotSingleLock = app.requestSingleInstanceLock();
+if (!gotSingleLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(() => {
+    registerIpcHandlers();
+    createWindow();
+    setupTray();
+    ensureSocialService();
+  });
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+    socialService?.disconnect();
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+}

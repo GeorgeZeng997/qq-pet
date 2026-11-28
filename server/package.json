@@ -1,0 +1,12 @@
+{
+  "name": "qq-pet-relay",
+  "version": "1.0.0",
+  "description": "Stealth zero-message-storage E2EE WebSocket relay with encrypted roster for QQ Pet",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.1"
+  }
+}
