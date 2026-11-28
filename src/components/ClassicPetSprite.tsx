@@ -26,6 +26,8 @@ interface LoadedAtlas {
   image: HTMLImageElement;
 }
 
+type IdlePlayState = 'stand' | 'zayan' | 'zhaoshou' | 'xiuxian';
+
 const atlasCache = new Map<string, Promise<LoadedAtlas>>();
 let codexImagePromise: Promise<HTMLImageElement> | null = null;
 
@@ -82,6 +84,26 @@ const ACCESSORY_OVERLAY: Record<
   sunglasses: { emoji: '🕶️', className: 'acc-eyes' },
 };
 
+function drawAtlasFrame(
+  ctx: CanvasRenderingContext2D,
+  canvas: HTMLCanvasElement,
+  atlas: LoadedAtlas,
+  frameIndex: number
+) {
+  if (atlas.frames.length === 0) return;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const f = atlas.frames[frameIndex % atlas.frames.length];
+  const { x, y, w, h } = f.frame;
+  const srcW = f.sourceSize.w || w;
+  const srcH = f.sourceSize.h || h;
+  const scale = Math.min((canvas.width - 6) / srcW, (canvas.height - 6) / srcH);
+  const dw = w * scale;
+  const dh = h * scale;
+  const dx = (canvas.width - srcW * scale) / 2 + f.spriteSourceSize.x * scale;
+  const dy = (canvas.height - srcH * scale) / 2 + f.spriteSourceSize.y * scale;
+  ctx.drawImage(atlas.image, x, y, w, h, dx, dy, dw, dh);
+}
+
 export const ClassicPetSprite: React.FC<ClassicPetSpriteProps> = ({
   gender,
   activity,
@@ -91,36 +113,51 @@ export const ClassicPetSprite: React.FC<ClassicPetSpriteProps> = ({
   burstKey,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [idleSubAni, setIdleSubAni] = useState<'xiuxian' | 'zayan' | 'zhaoshou'>('xiuxian');
+  const [idlePlay, setIdlePlay] = useState<IdlePlayState>('stand');
+  const lastBigIdleAtRef = useRef<number>(Date.now());
 
-  // Periodically vary idle animation between chilling, blinking, and waving
+  // Calm authentic QQ Pet idle scheduler:
+  // Stays peacefully on neutral standing frame most of the time,
+  // blinks naturally every 5-9s, and occasionally waves or stretches every 22-40s.
   useEffect(() => {
-    if (activity !== 'idle' || walkDirection) return;
-    const id = window.setInterval(() => {
-      const pool: Array<'xiuxian' | 'zayan' | 'zhaoshou'> = [
-        'xiuxian',
-        'xiuxian',
-        'zayan',
-        'zhaoshou',
-      ];
-      setIdleSubAni(pool[Math.floor(Math.random() * pool.length)]);
-    }, 6500);
-    return () => window.clearInterval(id);
-  }, [activity, walkDirection]);
+    if (activity !== 'idle' || walkDirection) {
+      setIdlePlay('stand');
+      return;
+    }
+    if (idlePlay !== 'stand') return;
+
+    const waitMs = 5000 + Math.floor(Math.random() * 4500);
+    const id = window.setTimeout(() => {
+      const now = Date.now();
+      const sinceBigIdle = now - lastBigIdleAtRef.current;
+      const r = Math.random();
+
+      if (sinceBigIdle > 22000 && r < 0.35) {
+        lastBigIdleAtRef.current = now;
+        setIdlePlay(Math.random() < 0.6 ? 'zhaoshou' : 'xiuxian');
+      } else {
+        setIdlePlay('zayan');
+      }
+    }, waitMs);
+
+    return () => window.clearTimeout(id);
+  }, [activity, walkDirection, idlePlay]);
 
   useEffect(() => {
     let cancelled = false;
     let timerId: number | null = null;
 
     const canvas = canvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (!canvas || !ctx) return;
+    const rawCtx = canvas?.getContext('2d');
+    if (!canvas || !rawCtx) return;
+    const safeCanvas: HTMLCanvasElement = canvas;
+    const context: CanvasRenderingContext2D = rawCtx;
 
     const drawCodexRow = (img: HTMLImageElement, row: number, frameCount: number, fps: number) => {
       let idx = 0;
       const render = () => {
         if (cancelled) return;
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        context.clearRect(0, 0, canvas.width, canvas.height);
         const sx = (idx % frameCount) * CODEX_CELL_W;
         const sy = row * CODEX_CELL_H;
         const scale = Math.min((canvas.width - 10) / CODEX_CELL_W, (canvas.height - 8) / CODEX_CELL_H);
@@ -128,29 +165,37 @@ export const ClassicPetSprite: React.FC<ClassicPetSpriteProps> = ({
         const dh = CODEX_CELL_H * scale;
         const dx = (canvas.width - dw) / 2;
         const dy = canvas.height - dh - 4;
-        ctx.drawImage(img, sx, sy, CODEX_CELL_W, CODEX_CELL_H, dx, dy, dw, dh);
+        context.drawImage(img, sx, sy, CODEX_CELL_W, CODEX_CELL_H, dx, dy, dw, dh);
         idx = (idx + 1) % frameCount;
       };
       render();
       timerId = window.setInterval(render, Math.round(1000 / fps));
     };
 
-    const drawAtlas = (atlas: LoadedAtlas, fps: number) => {
+    const drawAtlasLoop = (atlas: LoadedAtlas, fps: number) => {
       let idx = 0;
       const render = () => {
         if (cancelled || atlas.frames.length === 0) return;
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        const f = atlas.frames[idx];
-        const { x, y, w, h } = f.frame;
-        const srcW = f.sourceSize.w || w;
-        const srcH = f.sourceSize.h || h;
-        const scale = Math.min((canvas.width - 6) / srcW, (canvas.height - 6) / srcH);
-        const dw = w * scale;
-        const dh = h * scale;
-        const dx = (canvas.width - srcW * scale) / 2 + f.spriteSourceSize.x * scale;
-        const dy = (canvas.height - srcH * scale) / 2 + f.spriteSourceSize.y * scale;
-        ctx.drawImage(atlas.image, x, y, w, h, dx, dy, dw, dh);
+        drawAtlasFrame(context, canvas, atlas, idx);
         idx = (idx + 1) % atlas.frames.length;
+      };
+      render();
+      timerId = window.setInterval(render, Math.round(1000 / fps));
+    };
+
+    const drawAtlasOnce = (atlas: LoadedAtlas, fps: number, onDone: () => void) => {
+      let idx = 0;
+      const render = () => {
+        if (cancelled || atlas.frames.length === 0) return;
+        drawAtlasFrame(context, canvas, atlas, idx);
+        idx += 1;
+        if (idx >= atlas.frames.length) {
+          if (timerId !== null) {
+            window.clearInterval(timerId);
+            timerId = null;
+          }
+          onDone();
+        }
       };
       render();
       timerId = window.setInterval(render, Math.round(1000 / fps));
@@ -158,43 +203,61 @@ export const ClassicPetSprite: React.FC<ClassicPetSpriteProps> = ({
 
     async function startAnimation() {
       try {
-        // Walking / Sleeping / Working / Studying / Pomodoro use Codex classic QQPet spritesheet
+        // Walking / Sleeping / Working / Studying / Pomodoro use classic spritesheet
         if (walkDirection === 'left') {
           const sheet = await loadCodexSheet();
-          if (!cancelled) drawCodexRow(sheet, 1, 8, 9);
+          if (!cancelled) drawCodexRow(sheet, 1, 8, 7);
           return;
         }
         if (walkDirection === 'right') {
           const sheet = await loadCodexSheet();
-          if (!cancelled) drawCodexRow(sheet, 2, 8, 9);
+          if (!cancelled) drawCodexRow(sheet, 2, 8, 7);
           return;
         }
         if (activity === 'sleeping') {
           const sheet = await loadCodexSheet();
-          if (!cancelled) drawCodexRow(sheet, 6, 6, 4);
+          if (!cancelled) drawCodexRow(sheet, 6, 6, 3.5);
           return;
         }
         if (activity === 'working') {
           const sheet = await loadCodexSheet();
-          if (!cancelled) drawCodexRow(sheet, 7, 6, 8);
+          if (!cancelled) drawCodexRow(sheet, 7, 6, 6);
           return;
         }
         if (activity === 'studying' || activity === 'pomodoro') {
           const sheet = await loadCodexSheet();
-          if (!cancelled) drawCodexRow(sheet, 8, 8, 7);
+          if (!cancelled) drawCodexRow(sheet, 8, 8, 5.5);
           return;
         }
 
-        // Eating / Bathing / Playing / Idle use authentic GG/MM QQPet13 atlases
-        const aniMap: Record<string, { name: string; fps: number }> = {
-          eating: { name: 'chifan', fps: 14 },
-          bathing: { name: 'xizao', fps: 14 },
-          playing: { name: 'huaban', fps: 14 },
-          idle: { name: idleSubAni, fps: idleSubAni === 'zayan' ? 10 : 12 },
-        };
-        const chosen = aniMap[activity] ?? { name: 'xiuxian', fps: 12 };
-        const atlas = await loadLayaAtlas(gender, chosen.name);
-        if (!cancelled) drawAtlas(atlas, chosen.fps);
+        // Active care animations (looping while active)
+        if (activity === 'eating' || activity === 'bathing' || activity === 'playing') {
+          const aniMap: Record<'eating' | 'bathing' | 'playing', { name: string; fps: number }> = {
+            eating: { name: 'chifan', fps: 11 },
+            bathing: { name: 'xizao', fps: 11 },
+            playing: { name: 'huaban', fps: 11 },
+          };
+          const chosen = aniMap[activity];
+          const atlas = await loadLayaAtlas(gender, chosen.name);
+          if (!cancelled) drawAtlasLoop(atlas, chosen.fps);
+          return;
+        }
+
+        // Calm idle: draw neutral standing frame once (zero idle redraw overhead)
+        if (idlePlay === 'stand') {
+          const atlas = await loadLayaAtlas(gender, 'zayan');
+          if (!cancelled) drawAtlasFrame(context, safeCanvas, atlas, 0);
+          return;
+        }
+
+        // Play chosen idle gesture once, then settle back to calm stand
+        const fps = idlePlay === 'zayan' ? 11 : 9.5;
+        const atlas = await loadLayaAtlas(gender, idlePlay);
+        if (!cancelled) {
+          drawAtlasOnce(atlas, fps, () => {
+            if (!cancelled) setIdlePlay('stand');
+          });
+        }
       } catch (err) {
         console.error('[ClassicPetSprite] Animation load error:', err);
       }
@@ -206,7 +269,7 @@ export const ClassicPetSprite: React.FC<ClassicPetSpriteProps> = ({
       cancelled = true;
       if (timerId !== null) window.clearInterval(timerId);
     };
-  }, [gender, activity, walkDirection, idleSubAni]);
+  }, [gender, activity, walkDirection, idlePlay]);
 
   const acc = equippedAccessory ? ACCESSORY_OVERLAY[equippedAccessory] : null;
 

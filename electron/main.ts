@@ -16,8 +16,8 @@ import { createSocialIdentity, E2EESocialService } from './socialService';
 import { getStateFilePath, loadState, saveState } from './storage';
 import { AIChatRequest, AppState, FeedGiftPayload, PetStats, SocialConfig } from './types';
 
-const COMPACT_SIZE = { width: 320, height: 380 };
-const EXPANDED_SIZE = { width: 700, height: 560 };
+const COMPACT_SIZE = { width: 280, height: 320 };
+const EXPANDED_SIZE = { width: 690, height: 560 };
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -209,6 +209,23 @@ function setupTray(): void {
           mainWindow?.focus();
         },
       },
+      {
+        label: 'Open Main Panel',
+        click: () => {
+          mainWindow?.show();
+          mainWindow?.focus();
+          mainWindow?.webContents.send('tray:action', 'open-panel');
+        },
+      },
+      {
+        label: 'E2EE Friends',
+        click: () => {
+          mainWindow?.show();
+          mainWindow?.focus();
+          mainWindow?.webContents.send('tray:action', 'open-friends');
+        },
+      },
+      { type: 'separator' },
       {
         label: 'Always on Top',
         type: 'checkbox',

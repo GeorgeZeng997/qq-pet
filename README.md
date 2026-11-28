@@ -5,7 +5,7 @@ A cross-platform nostalgic desktop penguin pet built with **Electron + React + T
 ## Features
 
 1. **Floating Desktop Penguin (3 Render Modes)**
-   - Frameless, transparent, always-on-top, click-through background, draggable movement, left-click petting, right-click quick menu, and system tray persistence.
+   - Frameless, transparent, always-on-top, click-through background, draggable movement, left-click petting, double-click to toggle the main panel, right-click quick menu, and system tray persistence — pure floating penguin with no cluttered dock bar.
    - Switch anytime between **Classic Sprite Atlas**, **Modern Vector Dress-Up**, and **Custom Local SWF**, plus Boy (`Q-Boy`) / Girl (`Q-Girl`) styles.
 2. **Invite-Only E2EE 1-to-1 Pet Chat & Interactions**
    - **First-Launch Onboarding**: Enter your relay server domain (e.g. `pet.example.com`) and shared friends passphrase on first launch — no hardcoded server URL or secrets in the client binary.

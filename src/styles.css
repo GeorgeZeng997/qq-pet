@@ -30,7 +30,7 @@ body,
 }
 
 .pet-column {
-  width: 266px;
+  width: 248px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -95,7 +95,7 @@ body,
   width: 172px;
   height: 172px;
   display: block;
-  filter: drop-shadow(0 6px 10px rgba(15, 23, 42, 0.32));
+  filter: drop-shadow(0 4px 7px rgba(15, 23, 42, 0.24));
 }
 
 .classic-accessory {
@@ -136,7 +136,7 @@ body,
 
 .penguin-body-group {
   transform-origin: 90px 154px;
-  animation: idleBob 2.6s ease-in-out infinite;
+  animation: idleBob 4.2s ease-in-out infinite;
 }
 
 .penguin-stage.walking .penguin-body-group {
@@ -162,7 +162,7 @@ body,
 
 .penguin-eyes {
   transform-origin: 90px 64px;
-  animation: blink 4.8s infinite;
+  animation: blink 6.8s infinite;
 }
 
 .floating-hearts {
@@ -237,35 +237,52 @@ body,
 /* Right-click Context Menu */
 .pet-context-menu {
   position: absolute;
-  right: 10px;
-  top: 4px;
-  z-index: 20;
-  width: 128px;
-  padding: 5px;
-  border-radius: 12px;
+  right: 4px;
+  bottom: 8px;
+  z-index: 30;
+  width: 136px;
+  padding: 4px;
+  border-radius: 11px;
   background: rgba(15, 23, 42, 0.96);
   border: 1px solid rgba(148, 163, 184, 0.35);
   box-shadow: 0 12px 28px rgba(2, 6, 23, 0.6);
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   animation: popIn 0.14s ease-out;
 }
 
 .pet-context-menu button {
   border: none;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   color: #e2e8f0;
-  font-size: 12px;
+  font-size: 11.5px;
   text-align: left;
-  padding: 6px 8px;
+  padding: 5px 8px;
   cursor: pointer;
 }
 
 .pet-context-menu button:hover {
   background: rgba(56, 189, 248, 0.22);
   color: #ffffff;
+}
+
+.pet-unread-badge {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 10;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(251, 113, 133, 0.7);
+  background: rgba(244, 63, 94, 0.92);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(244, 63, 94, 0.45);
+  animation: popIn 0.2s ease-out;
 }
 
 /* Ruffle Stage */
@@ -1289,7 +1306,7 @@ body,
     transform: translateY(0px);
   }
   50% {
-    transform: translateY(-4px);
+    transform: translateY(-2.5px);
   }
 }
 

@@ -1,16 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  EyeOff,
-  Footprints,
-  Gamepad2,
-  Heart,
-  MessageCircle,
-  Settings,
-  ShoppingBag,
-  Users,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
 import { ClassicPetSprite } from './components/ClassicPetSprite';
 import { DrawerPanel, DrawerTab } from './components/DrawerPanel';
 import { OnboardingPanel } from './components/OnboardingPanel';
@@ -63,9 +51,7 @@ export const App: React.FC = () => {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<DrawerTab>('care');
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
-  const [speechBubble, setSpeechBubble] = useState<string>(
-    'I am back with classic sprites & Flash games! Click to pet, drag to move, or right-click for quick actions~'
-  );
+  const [speechBubble, setSpeechBubble] = useState<string>('');
   const [burstKey, setBurstKey] = useState(0);
   const [isSendingAI, setIsSendingAI] = useState(false);
   const [aiNotice, setAiNotice] = useState<string | null>(null);
@@ -86,6 +72,7 @@ export const App: React.FC = () => {
   const isHoveringRef = useRef(false);
   const speechTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const singleClickTimerRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -177,7 +164,9 @@ export const App: React.FC = () => {
       if (!merged.onboardingCompleted) {
         setDrawerOpen(true);
       } else if (ticked.notice) {
-        showBubble(ticked.notice, 7500);
+        showBubble(ticked.notice, 6500);
+      } else {
+        showBubble(`Hi! I'm ${merged.pet.name}~ (Double-click or right-click me)`, 4200);
       }
     }
     init();
@@ -189,6 +178,13 @@ export const App: React.FC = () => {
         setState((prev) => (prev ? { ...prev, alwaysOnTop: false } : prev));
       } else if (action === 'toggle-walk') {
         updateState((prev) => ({ ...prev, autoWalk: !prev.autoWalk }));
+      } else if (action === 'open-panel') {
+        setContextMenuOpen(false);
+        setDrawerOpen(true);
+      } else if (action === 'open-friends') {
+        setContextMenuOpen(false);
+        setActiveTab('friends');
+        setDrawerOpen(true);
       }
     });
 
@@ -197,6 +193,21 @@ export const App: React.FC = () => {
       unsubTray?.();
     };
   }, [persistState, showBubble, updateState]);
+
+  // Auto-close right-click context menu on Escape or window blur
+  useEffect(() => {
+    if (!contextMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenuOpen(false);
+    };
+    const onBlur = () => setContextMenuOpen(false);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [contextMenuOpen]);
 
   // Subscribe to E2EE social snapshot & incoming 1-to-1 events
   useEffect(() => {
@@ -330,8 +341,8 @@ export const App: React.FC = () => {
 
     let cancelled = false;
     let dir: -1 | 1 = Math.random() > 0.5 ? 1 : -1;
-    let walkingPhase = true;
-    let ticksLeft = 45;
+    let walkingPhase = false;
+    let ticksLeft = 75;
 
     const stepId = window.setInterval(async () => {
       if (cancelled || !window.qqPetAPI) return;
@@ -346,9 +357,9 @@ export const App: React.FC = () => {
         walkingPhase = !walkingPhase;
         if (walkingPhase) {
           dir = Math.random() > 0.5 ? 1 : -1;
-          ticksLeft = 35 + Math.floor(Math.random() * 45);
+          ticksLeft = 30 + Math.floor(Math.random() * 28); // ~2.5-5s gentle stroll
         } else {
-          ticksLeft = 22 + Math.floor(Math.random() * 25);
+          ticksLeft = 100 + Math.floor(Math.random() * 120); // ~8.5-19s calm rest
         }
       }
 
@@ -362,7 +373,7 @@ export const App: React.FC = () => {
 
       const minX = metrics.workArea.x + 8;
       const maxX = metrics.workArea.x + metrics.workArea.width - metrics.width - 8;
-      const nextX = metrics.x + dir * 4;
+      const nextX = metrics.x + dir * 2;
 
       if (nextX <= minX) {
         dir = 1;
@@ -371,8 +382,8 @@ export const App: React.FC = () => {
       }
 
       setWalkDirection(dir < 0 ? 'left' : 'right');
-      window.qqPetAPI.setWindowPosition(metrics.x + dir * 4, metrics.y);
-    }, 90);
+      window.qqPetAPI.setWindowPosition(metrics.x + dir * 2, metrics.y);
+    }, 85);
 
     return () => {
       cancelled = true;
@@ -506,11 +517,26 @@ export const App: React.FC = () => {
     dragStateRef.current.active = false;
 
     if (!wasMoved && state) {
-      const res = petHead(state.pet);
-      applyCareResult(res, 'pet');
-      if (Math.random() < 0.35) {
-        playClassicClip(2, state.soundEnabled);
+      if (singleClickTimerRef.current) {
+        window.clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+        // Double-click toggles the main panel cleanly without stray petting
+        if (state.onboardingCompleted) {
+          setContextMenuOpen(false);
+          setDrawerOpen((open) => !open);
+        }
+        return;
       }
+      singleClickTimerRef.current = window.setTimeout(() => {
+        singleClickTimerRef.current = null;
+        const cur = stateRef.current;
+        if (!cur) return;
+        const res = petHead(cur.pet);
+        applyCareResult(res, 'pet');
+        if (Math.random() < 0.25) {
+          playClassicClip(2, cur.soundEnabled);
+        }
+      }, 210);
     }
   };
 
@@ -997,14 +1023,36 @@ export const App: React.FC = () => {
             e.preventDefault();
             setContextMenuOpen((o) => !o);
           }}
-          title="Left-click to pet / Drag to move / Right-click menu / Drop .swf"
+          title="Click to pet / Double-click to open panel / Drag to move / Right-click menu"
         >
+          {totalUnread > 0 && !drawerOpen && (
+            <button
+              type="button"
+              className="pet-unread-badge"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setActiveTab('friends');
+                setDrawerOpen(true);
+              }}
+              title="Unread encrypted friend messages — click to open"
+            >
+              💌 {totalUnread > 9 ? '9+' : totalUnread}
+            </button>
+          )}
+
           {contextMenuOpen && (
             <div
               className="pet-context-menu"
               onClick={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
             >
+              <button type="button" onClick={() => openPanel('care')}>
+                📋 Main Panel
+              </button>
+              <button type="button" onClick={() => openPanel('friends')}>
+                💌 Friends{totalUnread > 0 ? ` (${totalUnread})` : ''}
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1042,9 +1090,6 @@ export const App: React.FC = () => {
                 }}
               >
                 🐾 {state.autoWalk ? 'Stop Walk' : 'Auto Walk'}
-              </button>
-              <button type="button" onClick={() => openPanel('friends')}>
-                💌 E2EE Whispers
               </button>
               <button type="button" onClick={() => openPanel('arcade')}>
                 🎮 Flash Arcade
@@ -1094,92 +1139,6 @@ export const App: React.FC = () => {
               burstKey={burstKey}
             />
           )}
-        </div>
-
-        <div
-          className="quick-dock"
-          onMouseEnter={handleInteractiveEnter}
-          onMouseLeave={handleInteractiveLeave}
-        >
-          <button
-            type="button"
-            className={drawerOpen && activeTab === 'care' ? 'active' : ''}
-            onClick={() => openPanel('care')}
-            title="Pet Care"
-          >
-            <Heart size={14} />
-          </button>
-          <button
-            type="button"
-            className={`dock-friends-btn ${drawerOpen && activeTab === 'friends' ? 'active' : ''}`}
-            onClick={() => openPanel('friends')}
-            title={
-              socialSnapshot.status === 'connected'
-                ? `E2EE Friends (${socialSnapshot.peers.filter((p) => p.online).length} online)`
-                : 'E2EE Friends'
-            }
-          >
-            <Users size={14} />
-            {totalUnread > 0 ? (
-              <span className="dock-unread-dot">{totalUnread > 9 ? '9+' : totalUnread}</span>
-            ) : socialSnapshot.status === 'connected' ? (
-              <span className="dock-online-dot" />
-            ) : null}
-          </button>
-          <button
-            type="button"
-            className={drawerOpen && activeTab === 'shop' ? 'active' : ''}
-            onClick={() => openPanel('shop')}
-            title="Shop & Wardrobe"
-          >
-            <ShoppingBag size={14} />
-          </button>
-          <button
-            type="button"
-            className={drawerOpen && activeTab === 'arcade' ? 'active' : ''}
-            onClick={() => openPanel('arcade')}
-            title="Flash Arcade"
-          >
-            <Gamepad2 size={14} />
-          </button>
-          <button
-            type="button"
-            className={drawerOpen && activeTab === 'chat' ? 'active' : ''}
-            onClick={() => openPanel('chat')}
-            title="AI Chat"
-          >
-            <MessageCircle size={14} />
-          </button>
-          <button
-            type="button"
-            className={state.autoWalk ? 'active' : ''}
-            onClick={() => handleToggleAutoWalk(!state.autoWalk)}
-            title={state.autoWalk ? 'Stop auto walk' : 'Enable desktop auto walk'}
-          >
-            <Footprints size={14} />
-          </button>
-          <button
-            type="button"
-            onClick={() => handleToggleSound(!state.soundEnabled)}
-            title={state.soundEnabled ? 'Mute sound' : 'Unmute sound'}
-          >
-            {state.soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
-          </button>
-          <button
-            type="button"
-            className={drawerOpen && activeTab === 'settings' ? 'active' : ''}
-            onClick={() => openPanel('settings')}
-            title="Settings"
-          >
-            <Settings size={14} />
-          </button>
-          <button
-            type="button"
-            onClick={() => window.qqPetAPI?.hideWindow()}
-            title="Hide to tray"
-          >
-            <EyeOff size={14} />
-          </button>
         </div>
       </div>
     </div>
