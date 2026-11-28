@@ -195,11 +195,14 @@ export interface WindowMetrics {
   workArea: { x: number; y: number; width: number; height: number };
 }
 
+export type WindowMode = 'compact' | 'visitor' | 'expanded' | 'expanded-visitor';
+
 export interface ElectronAPI {
   loadState: () => Promise<AppState>;
   saveState: (state: AppState) => Promise<void>;
   setIgnoreMouseEvents: (ignore: boolean) => void;
   setWindowExpanded: (expanded: boolean) => Promise<void>;
+  setWindowMode: (mode: WindowMode) => Promise<void>;
   moveWindowBy: (dx: number, dy: number) => void;
   getWindowMetrics: () => Promise<WindowMetrics | null>;
   setWindowPosition: (x: number, y: number) => void;

@@ -19,11 +19,14 @@ export interface WindowMetrics {
   workArea: { x: number; y: number; width: number; height: number };
 }
 
+export type WindowMode = 'compact' | 'visitor' | 'expanded' | 'expanded-visitor';
+
 export interface ElectronAPI {
   loadState: () => Promise<AppState>;
   saveState: (state: AppState) => Promise<void>;
   setIgnoreMouseEvents: (ignore: boolean) => void;
   setWindowExpanded: (expanded: boolean) => Promise<void>;
+  setWindowMode: (mode: WindowMode) => Promise<void>;
   moveWindowBy: (dx: number, dy: number) => void;
   getWindowMetrics: () => Promise<WindowMetrics | null>;
   setWindowPosition: (x: number, y: number) => void;
@@ -51,6 +54,7 @@ const api: ElectronAPI = {
   saveState: (state) => ipcRenderer.invoke('state:save', state),
   setIgnoreMouseEvents: (ignore) => ipcRenderer.send('window:ignore-mouse', ignore),
   setWindowExpanded: (expanded) => ipcRenderer.invoke('window:set-expanded', expanded),
+  setWindowMode: (mode) => ipcRenderer.invoke('window:set-mode', mode),
   moveWindowBy: (dx, dy) => ipcRenderer.send('window:move-by', { dx, dy }),
   getWindowMetrics: () => ipcRenderer.invoke('window:get-metrics'),
   setWindowPosition: (x, y) => ipcRenderer.send('window:set-position', { x, y }),

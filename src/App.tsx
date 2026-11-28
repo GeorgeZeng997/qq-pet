@@ -36,6 +36,7 @@ import {
 } from './petEngine';
 import { playClassicClip, playSound, SoundEffect } from './soundEngine';
 import {
+  AccessoryId,
   AIConfig,
   AppState,
   ChatMessage,
@@ -44,7 +45,20 @@ import {
   PetRenderMode,
   SocialConfig,
   SocialSnapshot,
+  WindowMode,
 } from './types';
+
+interface VisitorState {
+  peerId: string;
+  name: string;
+  gender: PetGender;
+  equippedAccessory: AccessoryId | null;
+  level: number;
+  phase: 'entering' | 'visiting' | 'leaving';
+  bubble: string;
+  activity: 'idle' | 'playing';
+  burstKey: number;
+}
 
 export const App: React.FC = () => {
   const [state, setState] = useState<AppState | null>(null);
@@ -64,8 +78,10 @@ export const App: React.FC = () => {
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
   const [unreadByPeer, setUnreadByPeer] = useState<Record<string, number>>({});
   const [bubblePeerId, setBubblePeerId] = useState<string | null>(null);
+  const [visitor, setVisitor] = useState<VisitorState | null>(null);
 
   const stateRef = useRef<AppState | null>(null);
+  const socialSnapshotRef = useRef<SocialSnapshot>(socialSnapshot);
   const drawerOpenRef = useRef(false);
   const activeTabRef = useRef<DrawerTab>('care');
   const selectedPeerRef = useRef<string | null>(null);
@@ -73,6 +89,10 @@ export const App: React.FC = () => {
   const speechTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const singleClickTimerRef = useRef<number | null>(null);
+  const visitorEnterTimerRef = useRef<number | null>(null);
+  const visitorStayTimerRef = useRef<number | null>(null);
+  const visitorLeaveTimerRef = useRef<number | null>(null);
+  const visitorActivityTimerRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -81,9 +101,130 @@ export const App: React.FC = () => {
   }>({ active: false, moved: false, lastScreenX: 0, lastScreenY: 0 });
 
   stateRef.current = state;
+  socialSnapshotRef.current = socialSnapshot;
   drawerOpenRef.current = drawerOpen;
   activeTabRef.current = activeTab;
   selectedPeerRef.current = selectedPeerId;
+
+  const clearVisitorTimers = useCallback(() => {
+    if (visitorEnterTimerRef.current) {
+      window.clearTimeout(visitorEnterTimerRef.current);
+      visitorEnterTimerRef.current = null;
+    }
+    if (visitorStayTimerRef.current) {
+      window.clearTimeout(visitorStayTimerRef.current);
+      visitorStayTimerRef.current = null;
+    }
+    if (visitorLeaveTimerRef.current) {
+      window.clearTimeout(visitorLeaveTimerRef.current);
+      visitorLeaveTimerRef.current = null;
+    }
+    if (visitorActivityTimerRef.current) {
+      window.clearTimeout(visitorActivityTimerRef.current);
+      visitorActivityTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleVisitorDeparture = useCallback((stayMs = 11000) => {
+    if (visitorStayTimerRef.current) {
+      window.clearTimeout(visitorStayTimerRef.current);
+    }
+    if (visitorLeaveTimerRef.current) {
+      window.clearTimeout(visitorLeaveTimerRef.current);
+      visitorLeaveTimerRef.current = null;
+    }
+    visitorStayTimerRef.current = window.setTimeout(() => {
+      visitorStayTimerRef.current = null;
+      setVisitor((prev) => (prev ? { ...prev, phase: 'leaving', bubble: '', activity: 'idle' } : null));
+      visitorLeaveTimerRef.current = window.setTimeout(() => {
+        visitorLeaveTimerRef.current = null;
+        setVisitor(null);
+      }, 1050);
+    }, stayMs);
+  }, []);
+
+  const summonVisitor = useCallback(
+    (
+      peerId: string,
+      fallbackName: string,
+      bubble: string,
+      opts?: { playBurst?: boolean; stayMs?: number }
+    ) => {
+      const peer = socialSnapshotRef.current.peers.find((p) => p.petId === peerId);
+      const profile = peer?.profile ?? {
+        name: fallbackName,
+        gender: 'boy' as PetGender,
+        level: 1,
+        equippedAccessory: null,
+      };
+
+      if (visitorEnterTimerRef.current) {
+        window.clearTimeout(visitorEnterTimerRef.current);
+        visitorEnterTimerRef.current = null;
+      }
+      if (visitorLeaveTimerRef.current) {
+        window.clearTimeout(visitorLeaveTimerRef.current);
+        visitorLeaveTimerRef.current = null;
+      }
+      if (visitorActivityTimerRef.current) {
+        window.clearTimeout(visitorActivityTimerRef.current);
+        visitorActivityTimerRef.current = null;
+      }
+
+      setVisitor((prev) => {
+        const alreadyHere = prev && prev.peerId === peerId && prev.phase === 'visiting';
+        if (alreadyHere) {
+          return {
+            ...prev,
+            name: profile.name,
+            gender: profile.gender,
+            equippedAccessory: profile.equippedAccessory,
+            level: profile.level,
+            phase: 'visiting',
+            bubble: bubble || prev.bubble,
+            activity: opts?.playBurst ? 'playing' : 'idle',
+            burstKey: opts?.playBurst ? prev.burstKey + 1 : prev.burstKey,
+          };
+        }
+        return {
+          peerId,
+          name: profile.name,
+          gender: profile.gender,
+          equippedAccessory: profile.equippedAccessory,
+          level: profile.level,
+          phase: 'entering',
+          bubble,
+          activity: 'idle',
+          burstKey: opts?.playBurst ? 1 : 0,
+        };
+      });
+
+      visitorEnterTimerRef.current = window.setTimeout(() => {
+        visitorEnterTimerRef.current = null;
+        setVisitor((prev) => {
+          if (!prev || prev.peerId !== peerId) return prev;
+          return {
+            ...prev,
+            phase: 'visiting',
+            activity: opts?.playBurst ? 'playing' : 'idle',
+            burstKey: opts?.playBurst ? prev.burstKey + 1 : prev.burstKey,
+          };
+        });
+      }, 1050);
+
+      if (opts?.playBurst) {
+        visitorActivityTimerRef.current = window.setTimeout(() => {
+          visitorActivityTimerRef.current = null;
+          setVisitor((prev) => (prev && prev.peerId === peerId ? { ...prev, activity: 'idle' } : prev));
+        }, 3600);
+      }
+
+      scheduleVisitorDeparture(opts?.stayMs ?? 11000);
+    },
+    [scheduleVisitorDeparture]
+  );
+
+  useEffect(() => clearVisitorTimers, [clearVisitorTimers]);
 
   const showBubble = useCallback((text: string, durationMs = 6500, fromPeerId: string | null = null) => {
     setSpeechBubble(text);
@@ -243,7 +384,15 @@ export const App: React.FC = () => {
         }));
         setBurstKey((k) => k + 1);
         playSound('pet', cur.soundEnabled);
-        showBubble(res.message, 7500, msg.peerId);
+        if (cur.social.bubbleNotify) {
+          summonVisitor(msg.peerId, event.peerName, '👉 Poke poke! Hey there~', {
+            playBurst: true,
+            stayMs: 10000,
+          });
+          showBubble('Hehe! Stop poking my belly~ (Mood +4)', 6500, msg.peerId);
+        } else {
+          showBubble(res.message, 6500, msg.peerId);
+        }
       } else if (msg.kind === 'feed' && event.feedGift) {
         const res = applyIncomingFeed(cur.pet, event.peerName, event.feedGift);
         updateState((prev) => ({
@@ -260,7 +409,17 @@ export const App: React.FC = () => {
         setBurstKey((k) => k + 1);
         playSound(res.leveledUp ? 'levelup' : 'eat', cur.soundEnabled);
         playClassicClip(1, cur.soundEnabled);
-        showBubble(res.message, 8000, msg.peerId);
+        if (cur.social.bubbleNotify) {
+          summonVisitor(
+            msg.peerId,
+            event.peerName,
+            `${event.feedGift.itemEmoji} Brought you ${event.feedGift.itemName}!`,
+            { playBurst: true, stayMs: 11000 }
+          );
+          showBubble(`Nom nom~ Thanks ${event.peerName}! So tasty ✨`, 7000, msg.peerId);
+        } else {
+          showBubble(res.message, 8000, msg.peerId);
+        }
       } else {
         updateState((prev) => ({
           ...prev,
@@ -270,8 +429,8 @@ export const App: React.FC = () => {
           },
         }));
         playSound('notify', cur.soundEnabled);
-        if (cur.social.bubbleNotify && !viewingThisPeer) {
-          showBubble(`💬 ${event.peerName}: ${msg.text}`, 8000, msg.peerId);
+        if (cur.social.bubbleNotify) {
+          summonVisitor(msg.peerId, event.peerName, msg.text, { stayMs: 12000 });
         }
       }
 
@@ -288,7 +447,7 @@ export const App: React.FC = () => {
       unsubState();
       unsubIncoming();
     };
-  }, [showBubble, updateState]);
+  }, [showBubble, summonVisitor, updateState]);
 
   // Sync encrypted profile to roster whenever pet appearance or activity changes
   useEffect(() => {
@@ -332,9 +491,9 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [persistState, showBubble]);
 
-  // Desktop Auto-Walk patrol loop
+  // Pause desktop auto-walk while drawer, context menu, or a friend visitor is active
   useEffect(() => {
-    if (!state?.autoWalk || drawerOpen || contextMenuOpen || !window.qqPetAPI) {
+    if (!state?.autoWalk || drawerOpen || contextMenuOpen || visitor || !window.qqPetAPI) {
       setWalkDirection(null);
       return;
     }
@@ -390,20 +549,28 @@ export const App: React.FC = () => {
       window.clearInterval(stepId);
       setWalkDirection(null);
     };
-  }, [state?.autoWalk, drawerOpen, contextMenuOpen]);
+  }, [state?.autoWalk, drawerOpen, contextMenuOpen, visitor]);
 
-  // Expand / shrink Electron window
+  // Dynamically size Electron window for compact / visitor / expanded / expanded-visitor
+  const hasDrawer = Boolean((state && !state.onboardingCompleted) || drawerOpen);
+  const hasVisitor = Boolean(visitor);
+
   useEffect(() => {
-    window.qqPetAPI?.setWindowExpanded(drawerOpen);
-  }, [drawerOpen]);
+    if (!window.qqPetAPI) return;
+    let mode: WindowMode = 'compact';
+    if (hasDrawer && hasVisitor) mode = 'expanded-visitor';
+    else if (hasDrawer) mode = 'expanded';
+    else if (hasVisitor) mode = 'visitor';
+    window.qqPetAPI.setWindowMode(mode);
+  }, [hasDrawer, hasVisitor]);
 
   // Click-through handling
   useEffect(() => {
     if (!window.qqPetAPI) return;
-    if (drawerOpen || contextMenuOpen) {
+    if (hasDrawer || contextMenuOpen) {
       window.qqPetAPI.setIgnoreMouseEvents(false);
     }
-  }, [drawerOpen, contextMenuOpen]);
+  }, [hasDrawer, contextMenuOpen]);
 
   const handleInteractiveEnter = useCallback(() => {
     isHoveringRef.current = true;
@@ -412,10 +579,10 @@ export const App: React.FC = () => {
 
   const handleInteractiveLeave = useCallback(() => {
     isHoveringRef.current = false;
-    if (!drawerOpen && !contextMenuOpen && !dragStateRef.current.active) {
+    if (!hasDrawer && !contextMenuOpen && !dragStateRef.current.active) {
       window.qqPetAPI?.setIgnoreMouseEvents(true);
     }
-  }, [drawerOpen, contextMenuOpen]);
+  }, [hasDrawer, contextMenuOpen]);
 
   // AI chat handler
   const triggerAIChat = useCallback(
@@ -807,6 +974,8 @@ export const App: React.FC = () => {
   const handleSocialSendText = useCallback(
     async (peerId: string, text: string) => {
       if (!window.qqPetAPI) return;
+      const peerName =
+        socialSnapshotRef.current.peers.find((p) => p.petId === peerId)?.profile.name ?? 'Friend';
       const res = await window.qqPetAPI.socialSendText(peerId, text);
       const entry: PeerMessage = {
         id: res.msgId ?? `out-${Date.now()}`,
@@ -820,16 +989,19 @@ export const App: React.FC = () => {
       appendPeerMessage(peerId, entry);
       if (!res.ok && res.error) {
         showBubble(res.error, 4500);
+      } else if (res.ok && stateRef.current?.social.bubbleNotify) {
+        showBubble(text, 6500, peerId);
+        summonVisitor(peerId, peerName, '', { stayMs: 11000 });
       }
     },
-    [appendPeerMessage, showBubble]
+    [appendPeerMessage, showBubble, summonVisitor]
   );
 
   const handleSocialSendPoke = useCallback(
     async (peerId: string) => {
       if (!window.qqPetAPI) return;
       const peerName =
-        socialSnapshot.peers.find((p) => p.petId === peerId)?.profile.name ?? 'Friend';
+        socialSnapshotRef.current.peers.find((p) => p.petId === peerId)?.profile.name ?? 'Friend';
       const res = await window.qqPetAPI.socialSendPoke(peerId);
       if (!res.ok) {
         showBubble(res.error ?? 'Friend is offline — cannot poke right now~', 4500);
@@ -845,9 +1017,12 @@ export const App: React.FC = () => {
         timestamp: Date.now(),
         status: 'delivered',
       });
-      showBubble(`👉 Poked ${peerName}'s penguin!`, 3500);
+      showBubble(`👉 Poked ${peerName}!`, 4500, peerId);
+      if (stateRef.current?.social.bubbleNotify) {
+        summonVisitor(peerId, peerName, 'Hey! That tickles~', { playBurst: true, stayMs: 10000 });
+      }
     },
-    [appendPeerMessage, showBubble, socialSnapshot.peers]
+    [appendPeerMessage, showBubble, summonVisitor]
   );
 
   const handleSocialSendFeed = useCallback(
@@ -861,7 +1036,7 @@ export const App: React.FC = () => {
       }
 
       const peerName =
-        socialSnapshot.peers.find((p) => p.petId === peerId)?.profile.name ?? 'Friend';
+        socialSnapshotRef.current.peers.find((p) => p.petId === peerId)?.profile.name ?? 'Friend';
       const res = await window.qqPetAPI.socialSendFeed(peerId, {
         itemId: item.id,
         itemName: item.name,
@@ -903,9 +1078,15 @@ export const App: React.FC = () => {
         },
       }));
       playSound('coin', cur.soundEnabled);
-      showBubble(`${item.emoji} Treated ${peerName} to ${item.name}!`, 4000);
+      showBubble(`${item.emoji} Have some ${item.name}, ${peerName}!`, 5000, peerId);
+      if (cur.social.bubbleNotify) {
+        summonVisitor(peerId, peerName, `${item.emoji} Yay, thank you!`, {
+          playBurst: true,
+          stayMs: 11000,
+        });
+      }
     },
-    [showBubble, socialSnapshot.peers, updateState]
+    [showBubble, summonVisitor, updateState]
   );
 
   const handleClearPeerChat = useCallback(
@@ -988,6 +1169,67 @@ export const App: React.FC = () => {
               onResetPet={handleResetPet}
             />
           )}
+        </div>
+      )}
+
+      {visitor && (
+        <div
+          className={`visitor-column phase-${visitor.phase}`}
+          onMouseEnter={handleInteractiveEnter}
+          onMouseLeave={handleInteractiveLeave}
+          onClick={() => {
+            handleSelectPeer(visitor.peerId);
+            setActiveTab('friends');
+            setDrawerOpen(true);
+            scheduleVisitorDeparture(11000);
+          }}
+          title={`${visitor.name} is visiting — click to reply`}
+        >
+          {visitor.bubble && visitor.phase === 'visiting' && (
+            <div className="speech-bubble visitor-speech-bubble">
+              {visitor.bubble}
+            </div>
+          )}
+          <div className="visitor-sprite-box">
+            {state.renderMode === 'svg' ? (
+              <PenguinSprite
+                gender={visitor.gender}
+                activity={visitor.activity}
+                mood={90}
+                hunger={90}
+                cleanliness={90}
+                health={100}
+                equippedAccessory={visitor.equippedAccessory}
+                walkDirection={
+                  visitor.phase === 'entering'
+                    ? 'right'
+                    : visitor.phase === 'leaving'
+                      ? 'left'
+                      : null
+                }
+                burstKey={visitor.burstKey}
+              />
+            ) : (
+              <ClassicPetSprite
+                gender={visitor.gender}
+                activity={visitor.activity}
+                walkDirection={
+                  visitor.phase === 'entering'
+                    ? 'right'
+                    : visitor.phase === 'leaving'
+                      ? 'left'
+                      : null
+                }
+                health={100}
+                equippedAccessory={visitor.equippedAccessory}
+                burstKey={visitor.burstKey}
+              />
+            )}
+          </div>
+          <div className="visitor-nametag">
+            <span className="visitor-online-dot" />
+            <span>{visitor.name}</span>
+          </div>
         </div>
       )}
 

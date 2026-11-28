@@ -1931,3 +1931,88 @@ body,
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+
+/* --- Visiting Friend Penguin Drop-In --- */
+.visitor-column {
+  width: 170px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: transform 1.02s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.8s ease;
+}
+
+.visitor-column.phase-entering {
+  animation: visitorWalkIn 1.05s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.visitor-column.phase-visiting {
+  transform: translateX(0);
+  opacity: 1;
+}
+
+.visitor-column.phase-leaving {
+  transform: translateX(-115px);
+  opacity: 0;
+}
+
+.visitor-sprite-box {
+  width: 156px;
+  height: 156px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform: scale(0.92);
+  transform-origin: bottom center;
+}
+
+.visitor-speech-bubble {
+  max-width: 168px;
+  border-color: rgba(52, 211, 153, 0.58);
+  background: rgba(6, 38, 36, 0.94);
+  color: #ecfdf5;
+}
+
+.visitor-speech-bubble::after {
+  background: rgba(6, 38, 36, 0.94);
+  border-right-color: rgba(52, 211, 153, 0.58);
+  border-bottom-color: rgba(52, 211, 153, 0.58);
+}
+
+.visitor-nametag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  margin-top: -6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.86);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #a7f3d0;
+  font-size: 10.5px;
+  font-weight: 600;
+  box-shadow: 0 4px 12px rgba(2, 6, 23, 0.35);
+}
+
+.visitor-online-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 6px #22c55e;
+}
+
+@keyframes visitorWalkIn {
+  from {
+    transform: translateX(-115px);
+    opacity: 0.15;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}

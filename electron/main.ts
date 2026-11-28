@@ -16,13 +16,19 @@ import { createSocialIdentity, E2EESocialService } from './socialService';
 import { getStateFilePath, loadState, saveState } from './storage';
 import { AIChatRequest, AppState, FeedGiftPayload, PetStats, SocialConfig } from './types';
 
-const COMPACT_SIZE = { width: 280, height: 320 };
-const EXPANDED_SIZE = { width: 690, height: 560 };
+type WindowMode = 'compact' | 'visitor' | 'expanded' | 'expanded-visitor';
+
+const WINDOW_SIZES: Record<WindowMode, { width: number; height: number }> = {
+  compact: { width: 280, height: 320 },
+  visitor: { width: 460, height: 320 },
+  expanded: { width: 690, height: 560 },
+  'expanded-visitor': { width: 850, height: 560 },
+};
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let socialService: E2EESocialService | null = null;
-let isExpanded = false;
+let windowMode: WindowMode = 'compact';
 let isQuitting = false;
 
 function ensureSocialService(): E2EESocialService {
@@ -110,7 +116,7 @@ function toSafeInt(n: number): number {
 }
 
 function getTargetSize() {
-  return isExpanded ? EXPANDED_SIZE : COMPACT_SIZE;
+  return WINDOW_SIZES[windowMode];
 }
 
 function setWindowPositionSafe(x: number, y: number): void {
@@ -137,12 +143,13 @@ function clampPositionToScreen(x: number, y: number, width: number, height: numb
 
 function createWindow(): void {
   const saved = loadState();
-  const pos = saved.windowPosition ?? getDefaultPosition(COMPACT_SIZE.width, COMPACT_SIZE.height);
-  const safePos = clampPositionToScreen(pos.x, pos.y, COMPACT_SIZE.width, COMPACT_SIZE.height);
+  const compact = WINDOW_SIZES.compact;
+  const pos = saved.windowPosition ?? getDefaultPosition(compact.width, compact.height);
+  const safePos = clampPositionToScreen(pos.x, pos.y, compact.width, compact.height);
 
   mainWindow = new BrowserWindow({
-    width: COMPACT_SIZE.width,
-    height: COMPACT_SIZE.height,
+    width: compact.width,
+    height: compact.height,
     x: safePos.x,
     y: safePos.y,
     transparent: true,
@@ -344,14 +351,14 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('window:set-expanded', (_event, expanded: boolean) => {
+  const applyWindowMode = (nextMode: WindowMode) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (isExpanded === expanded) return;
-    isExpanded = expanded;
+    if (windowMode === nextMode) return;
+    windowMode = nextMode;
 
     const [curX, curY] = mainWindow.getPosition();
     const [curW, curH] = mainWindow.getSize();
-    const target = expanded ? EXPANDED_SIZE : COMPACT_SIZE;
+    const target = WINDOW_SIZES[nextMode];
 
     const newX = curX + (curW - target.width);
     const newY = curY + (curH - target.height);
@@ -366,6 +373,16 @@ function registerIpcHandlers(): void {
       },
       false
     );
+  };
+
+  ipcMain.handle('window:set-mode', (_event, mode: WindowMode) => {
+    if (mode in WINDOW_SIZES) {
+      applyWindowMode(mode);
+    }
+  });
+
+  ipcMain.handle('window:set-expanded', (_event, expanded: boolean) => {
+    applyWindowMode(expanded ? 'expanded' : 'compact');
   });
 
   ipcMain.handle('window:set-always-on-top', (_event, value: boolean) => {
