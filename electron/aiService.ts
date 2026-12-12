@@ -1,3 +1,4 @@
+import { isAllowedAiBaseUrl } from './security';
 import { AIChatRequest, AIChatResponse, PetStats } from './types';
 
 function describeActivity(activity: PetStats['activity'], label?: string): string {
@@ -92,7 +93,15 @@ export async function requestAIChat(req: AIChatRequest): Promise<AIChatResponse>
     };
   }
 
-  const baseUrl = ai.baseUrl.replace(/\/+$/, '');
+  if (!isAllowedAiBaseUrl(ai.baseUrl)) {
+    return {
+      reply: buildFallbackReply(req),
+      fromFallback: true,
+      error: 'Invalid AI Base URL: only http:// and https:// endpoints are allowed',
+    };
+  }
+
+  const baseUrl = ai.baseUrl.trim().replace(/\/+$/, '');
   const endpoint = `${baseUrl}/chat/completions`;
   const nowStr = new Date().toLocaleString('en-US', { hour12: false });
 
@@ -109,14 +118,17 @@ export async function requestAIChat(req: AIChatRequest): Promise<AIChatResponse>
     'Naturally reflect the status above. Keep replies concise and lively (under 40 words) with no Markdown headings.',
   ].join('\n');
 
-  const recentMessages = history.slice(-10).map((m) => ({
-    role: m.role,
-    content: m.content,
-  }));
+  const recentMessages = history
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .slice(-10)
+    .map((m) => ({
+      role: m.role,
+      content: m.content.slice(0, 2000),
+    }));
 
   const promptMessage = proactive
     ? '(System prompt: Based on your current stats and local time, proactively say hi, remind the user to hydrate/rest, or ask playfully for care in 1-2 short sentences.)'
-    : userMessage;
+    : userMessage.slice(0, 2000);
 
   // Avoid sending duplicate consecutive user messages if history already ends with this prompt
   const lastHistory = recentMessages[recentMessages.length - 1];
@@ -126,10 +138,9 @@ export async function requestAIChat(req: AIChatRequest): Promise<AIChatResponse>
     ? recentMessages
     : [...recentMessages, { role: 'user' as const, content: promptMessage }];
 
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 25000);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 25000);
-
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
@@ -148,8 +159,6 @@ export async function requestAIChat(req: AIChatRequest): Promise<AIChatResponse>
       }),
       signal: controller.signal,
     });
-
-    clearTimeout(timeout);
 
     if (!response.ok) {
       const errBody = await response.text().catch(() => '');
@@ -181,5 +190,7 @@ export async function requestAIChat(req: AIChatRequest): Promise<AIChatResponse>
       fromFallback: true,
       error: `Request failed: ${message}`,
     };
+  } finally {
+    clearTimeout(timeout);
   }
 }

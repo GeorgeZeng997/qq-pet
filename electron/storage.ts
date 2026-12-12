@@ -158,9 +158,17 @@ export function saveState(state: AppState): void {
       diary: state.diary.slice(-60),
       peerChats: sanitizePeerChats(state.peerChats),
     };
-    fs.writeFileSync(tempPath, JSON.stringify(sanitized, null, 2), 'utf-8');
+    fs.writeFileSync(tempPath, JSON.stringify(sanitized, null, 2), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
     fs.renameSync(tempPath, filePath);
   } catch (err) {
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    } catch {
+      // ignore cleanup error
+    }
     console.error('[storage] Failed to save state:', err);
   }
 }

@@ -65,9 +65,9 @@ const api: ElectronAPI = {
   aiChat: (req) => ipcRenderer.invoke('ai:chat', req),
   pickSwfFile: () => ipcRenderer.invoke('swf:pick-file'),
   readSwfFile: async (filePath) => {
-    const buf = (await ipcRenderer.invoke('swf:read-file', filePath)) as Buffer | null;
+    const buf = (await ipcRenderer.invoke('swf:read-file', filePath)) as Uint8Array | ArrayBuffer | null;
     if (!buf) return null;
-    return new Uint8Array(buf);
+    return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   },
   getPathForFile: (file) => {
     try {

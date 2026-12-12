@@ -104,6 +104,16 @@ export const FriendsTab: React.FC<FriendsTabProps> = ({
   const [sending, setSending] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setServerDraft(extractDisplayDomain(socialConfig.serverUrl));
@@ -193,9 +203,15 @@ export const FriendsTab: React.FC<FriendsTabProps> = ({
 
   const handleCopyMyId = () => {
     if (!snapshot.myPetId) return;
-    navigator.clipboard?.writeText(snapshot.myPetId);
+    navigator.clipboard?.writeText(snapshot.myPetId)?.catch(() => {});
     setCopiedId(true);
-    setTimeout(() => setCopiedId(false), 1500);
+    if (copiedTimerRef.current) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopiedId(false);
+    }, 1500);
   };
 
   return (

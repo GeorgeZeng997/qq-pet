@@ -176,6 +176,16 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
   const [playingGame, setPlayingGame] = useState<BundledSwfGame | null>(null);
   const [arcadeReadyIn, setArcadeReadyIn] = useState(0);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const savedTipTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (savedTipTimerRef.current) {
+        window.clearTimeout(savedTipTimerRef.current);
+        savedTipTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!playingGame) {
@@ -238,7 +248,13 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
     onUpdatePetProfile(nameDraft.trim() || 'Q-Boy', pet.gender);
     onUpdateAIConfig(aiDraft);
     setSavedTip(true);
-    setTimeout(() => setSavedTip(false), 1800);
+    if (savedTipTimerRef.current) {
+      window.clearTimeout(savedTipTimerRef.current);
+    }
+    savedTipTimerRef.current = window.setTimeout(() => {
+      savedTipTimerRef.current = null;
+      setSavedTip(false);
+    }, 1800);
   };
 
   return (
@@ -880,7 +896,7 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                   onChange={(e) =>
                     setAiDraft({
                       ...aiDraft,
-                      proactiveMinutes: Math.max(0, Number(e.target.value) || 0),
+                      proactiveMinutes: Math.min(240, Math.max(0, Math.floor(Number(e.target.value) || 0))),
                     })
                   }
                 />

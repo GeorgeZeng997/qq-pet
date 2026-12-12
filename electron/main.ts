@@ -1,22 +1,42 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import {
   app,
   BrowserWindow,
   dialog,
   ipcMain,
+  IpcMainEvent,
+  IpcMainInvokeEvent,
   Menu,
   nativeImage,
   screen,
+  session,
   shell,
   Tray,
 } from 'electron';
 import { requestAIChat } from './aiService';
+import {
+  buildCspHeader,
+  isSafeExternalUrl,
+  isTrustedIpcUrl,
+  isValidAppStatePayload,
+  isValidPetStatsObject,
+  isValidWindowMode,
+  mergeStatePreservingSecrets,
+  readValidatedSwfFile,
+  redactStateForRenderer,
+  validateAiChatRequest,
+  validateCoordinatePair,
+  validateDeltaPair,
+  validateFeedGiftPayload,
+  validatePetId,
+  validateSendTextPayload,
+  validateSocialConfig,
+  WindowMode,
+} from './security';
 import { createSocialIdentity, E2EESocialService } from './socialService';
 import { getStateFilePath, loadState, saveState } from './storage';
-import { AIChatRequest, AppState, FeedGiftPayload, PetStats, SocialConfig } from './types';
 
-type WindowMode = 'compact' | 'visitor' | 'expanded' | 'expanded-visitor';
+const ALLOWED_PERMISSIONS = new Set(['clipboard-sanitized-write']);
 
 const WINDOW_SIZES: Record<WindowMode, { width: number; height: number }> = {
   compact: { width: 280, height: 320 },
@@ -212,8 +232,37 @@ function createWindow(): void {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false,
+      nodeIntegrationInSubFrames: false,
+      nodeIntegrationInWorker: false,
     },
+  });
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+
+  // Block popups and untrusted external URL protocol schemes (e.g. Flash getURL or injected links)
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeExternalUrl(url)) {
+      shell.openExternal(url).catch((err) => {
+        console.error('[security] Failed to open external URL:', err);
+      });
+    }
+    return { action: 'deny' };
+  });
+
+  // Block top-level navigation away from our bundled app / dev server
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isTrustedIpcUrl(targetUrl, devUrl)) {
+      event.preventDefault();
+    }
+  });
+
+  // Never allow attaching <webview> tags
+  mainWindow.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
   });
 
   if (saved.alwaysOnTop) {
@@ -231,7 +280,6 @@ function createWindow(): void {
     }
   });
 
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
     mainWindow.loadURL(devUrl);
   } else {
@@ -369,51 +417,85 @@ function setupTray(): void {
   });
 }
 
+function setupSessionSecurity(): void {
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const cspHeader = buildCspHeader(devUrl);
+
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    callback(ALLOWED_PERMISSIONS.has(permission));
+  });
+
+  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+    return ALLOWED_PERMISSIONS.has(permission);
+  });
+
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const responseHeaders: Record<string, string | string[]> = {
+      ...(details.responseHeaders ?? {}),
+    };
+    for (const key of Object.keys(responseHeaders)) {
+      if (key.toLowerCase() === 'content-security-policy') {
+        delete responseHeaders[key];
+      }
+    }
+    responseHeaders['Content-Security-Policy'] = [cspHeader];
+    callback({ responseHeaders });
+  });
+}
+
+function isTrustedIpcSender(event: IpcMainInvokeEvent | IpcMainEvent): boolean {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (event.sender !== mainWindow.webContents) return false;
+  const frameUrl = event.senderFrame?.url ?? event.sender.getURL();
+  return isTrustedIpcUrl(frameUrl, process.env.VITE_DEV_SERVER_URL);
+}
+
 function registerIpcHandlers(): void {
-  ipcMain.handle('state:load', () => {
+  ipcMain.handle('state:load', (event) => {
+    if (!isTrustedIpcSender(event)) throw new Error('Unauthorized IPC sender');
     const svc = ensureSocialService();
     const state = loadState();
     if (!state.socialIdentity) {
       state.socialIdentity = svc.getIdentity();
       saveState(state);
     }
-    return state;
+    return redactStateForRenderer(state);
   });
 
-  ipcMain.handle('state:save', (_event, state: AppState) => {
-    // Preserve main-process-managed identity and live windowPosition so renderer ticks never clobber them
+  ipcMain.handle('state:save', (event, state: unknown) => {
+    if (!isTrustedIpcSender(event)) return;
+    if (!isValidAppStatePayload(state)) return;
+    // Always preserve main-process-managed identity (including private key) and live windowPosition
     const existing = loadState();
-    const next: AppState = {
-      ...state,
-      socialIdentity: state.socialIdentity ?? existing.socialIdentity,
-      windowPosition: compactAnchor ?? existing.windowPosition,
-    };
+    const next = mergeStatePreservingSecrets(state, existing, compactAnchor);
     saveState(next);
   });
 
-  ipcMain.on('window:ignore-mouse', (_event, ignore: boolean) => {
+  ipcMain.on('window:ignore-mouse', (event, ignore: unknown) => {
+    if (!isTrustedIpcSender(event) || typeof ignore !== 'boolean') return;
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.setIgnoreMouseEvents(ignore, { forward: true });
   });
 
-  ipcMain.on('window:move-by', (_event, payload: { dx?: number; dy?: number } | null) => {
-    if (!mainWindow || mainWindow.isDestroyed() || !payload) return;
-    const dx = Number(payload.dx);
-    const dy = Number(payload.dy);
-    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+  ipcMain.on('window:move-by', (event, payload: unknown) => {
+    if (!isTrustedIpcSender(event)) return;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const delta = validateDeltaPair(payload);
+    if (!delta) return;
     const [x, y] = mainWindow.getPosition();
-    setWindowPositionSafe(x + dx, y + dy);
+    setWindowPositionSafe(x + delta.dx, y + delta.dy);
   });
 
-  ipcMain.on('window:set-position', (_event, payload: { x?: number; y?: number } | null) => {
-    if (!mainWindow || mainWindow.isDestroyed() || !payload) return;
-    const x = Number(payload.x);
-    const y = Number(payload.y);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    setWindowPositionSafe(x, y);
+  ipcMain.on('window:set-position', (event, payload: unknown) => {
+    if (!isTrustedIpcSender(event)) return;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const coords = validateCoordinatePair(payload);
+    if (!coords) return;
+    setWindowPositionSafe(coords.x, coords.y);
   });
 
-  ipcMain.handle('window:get-metrics', () => {
+  ipcMain.handle('window:get-metrics', (event) => {
+    if (!isTrustedIpcSender(event)) return null;
     if (!mainWindow || mainWindow.isDestroyed()) return null;
     const [x, y] = mainWindow.getPosition();
     const [width, height] = mainWindow.getSize();
@@ -466,33 +548,47 @@ function registerIpcHandlers(): void {
     );
   };
 
-  ipcMain.handle('window:set-mode', (_event, mode: WindowMode) => {
-    if (mode in WINDOW_SIZES) {
+  ipcMain.handle('window:set-mode', (event, mode: unknown) => {
+    if (!isTrustedIpcSender(event)) return;
+    if (isValidWindowMode(mode)) {
       applyWindowMode(mode);
     }
   });
 
-  ipcMain.handle('window:set-expanded', (_event, expanded: boolean) => {
+  ipcMain.handle('window:set-expanded', (event, expanded: unknown) => {
+    if (!isTrustedIpcSender(event) || typeof expanded !== 'boolean') return;
     applyWindowMode(expanded ? 'expanded' : 'compact');
   });
 
-  ipcMain.handle('window:set-always-on-top', (_event, value: boolean) => {
+  ipcMain.handle('window:set-always-on-top', (event, value: unknown) => {
+    if (!isTrustedIpcSender(event) || typeof value !== 'boolean') return;
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.setAlwaysOnTop(value, 'screen-saver');
   });
 
-  ipcMain.on('window:hide', () => {
+  ipcMain.on('window:hide', (event) => {
+    if (!isTrustedIpcSender(event)) return;
     mainWindow?.hide();
   });
 
-  ipcMain.handle('app:open-data-dir', () => {
+  ipcMain.handle('app:open-data-dir', (event) => {
+    if (!isTrustedIpcSender(event)) return;
     shell.showItemInFolder(getStateFilePath());
   });
 
-  ipcMain.handle('ai:chat', (_event, req: AIChatRequest) => requestAIChat(req));
+  ipcMain.handle('ai:chat', (event, req: unknown) => {
+    if (!isTrustedIpcSender(event)) {
+      return { reply: 'Unauthorized request', fromFallback: true, error: 'Unauthorized IPC sender' };
+    }
+    const validated = validateAiChatRequest(req);
+    if (!validated) {
+      return { reply: 'Invalid AI chat request', fromFallback: true, error: 'Invalid AI chat payload' };
+    }
+    return requestAIChat(validated);
+  });
 
-  ipcMain.handle('swf:pick-file', async () => {
-    if (!mainWindow) return null;
+  ipcMain.handle('swf:pick-file', async (event) => {
+    if (!isTrustedIpcSender(event) || !mainWindow) return null;
     const result = await dialog.showOpenDialog(mainWindow, {
       title: 'Select Classic Flash (.swf) Asset',
       filters: [{ name: 'Flash Animation (*.swf)', extensions: ['swf'] }],
@@ -508,51 +604,82 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('swf:read-file', (_event, filePath: string) => {
-    try {
-      if (!filePath || !fs.existsSync(filePath)) return null;
-      return fs.readFileSync(filePath);
-    } catch (err) {
-      console.error('[swf] Failed to read SWF file:', err);
-      return null;
-    }
+  ipcMain.handle('swf:read-file', (event, filePath: unknown) => {
+    if (!isTrustedIpcSender(event)) return null;
+    return readValidatedSwfFile(filePath);
   });
 
   // --- E2EE Social IPC ---
-  ipcMain.handle('social:get-snapshot', () => ensureSocialService().getSnapshot());
-
-  ipcMain.handle(
-    'social:connect',
-    (_event, payload: { config: SocialConfig; pet: PetStats }) => {
-      return ensureSocialService().connect(payload.config, payload.pet);
+  ipcMain.handle('social:get-snapshot', (event) => {
+    if (!isTrustedIpcSender(event)) {
+      return { status: 'disconnected', myPetId: '', peers: [] };
     }
-  );
+    return ensureSocialService().getSnapshot();
+  });
 
-  ipcMain.handle('social:disconnect', () => {
+  ipcMain.handle('social:connect', (event, payload: unknown) => {
+    if (!isTrustedIpcSender(event)) return { ok: false, error: 'Unauthorized IPC sender' };
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, error: 'Invalid connect payload' };
+    }
+    const p = payload as { config?: unknown; pet?: unknown };
+    const config = validateSocialConfig(p.config);
+    if (!config || !isValidPetStatsObject(p.pet)) {
+      return { ok: false, error: 'Invalid server configuration or pet profile' };
+    }
+    return ensureSocialService().connect(config, p.pet);
+  });
+
+  ipcMain.handle('social:disconnect', (event) => {
+    if (!isTrustedIpcSender(event)) return;
     ensureSocialService().disconnect();
   });
 
-  ipcMain.on('social:update-profile', (_event, pet: PetStats) => {
+  ipcMain.on('social:update-profile', (event, pet: unknown) => {
+    if (!isTrustedIpcSender(event) || !isValidPetStatsObject(pet)) return;
     ensureSocialService().updateProfile(pet);
   });
 
-  ipcMain.handle(
-    'social:send-text',
-    (_event, payload: { targetPetId: string; text: string }) => {
-      return ensureSocialService().sendText(payload.targetPetId, payload.text);
+  ipcMain.handle('social:send-text', (event, payload: unknown) => {
+    if (!isTrustedIpcSender(event)) {
+      return { ok: false, status: 'error' as const, error: 'Unauthorized IPC sender' };
     }
-  );
-
-  ipcMain.handle('social:send-poke', (_event, payload: { targetPetId: string }) => {
-    return ensureSocialService().sendPoke(payload.targetPetId);
+    const validated = validateSendTextPayload(payload);
+    if (!validated) {
+      return { ok: false, status: 'error' as const, error: 'Invalid recipient or message payload' };
+    }
+    return ensureSocialService().sendText(validated.targetPetId, validated.text);
   });
 
-  ipcMain.handle(
-    'social:send-feed',
-    (_event, payload: { targetPetId: string; gift: FeedGiftPayload }) => {
-      return ensureSocialService().sendFeed(payload.targetPetId, payload.gift);
+  ipcMain.handle('social:send-poke', (event, payload: unknown) => {
+    if (!isTrustedIpcSender(event)) {
+      return { ok: false, status: 'error' as const, error: 'Unauthorized IPC sender' };
     }
-  );
+    const targetPetId =
+      payload && typeof payload === 'object'
+        ? validatePetId((payload as { targetPetId?: unknown }).targetPetId)
+        : null;
+    if (!targetPetId) {
+      return { ok: false, status: 'error' as const, error: 'Invalid recipient ID' };
+    }
+    return ensureSocialService().sendPoke(targetPetId);
+  });
+
+  ipcMain.handle('social:send-feed', (event, payload: unknown) => {
+    if (!isTrustedIpcSender(event)) {
+      return { ok: false, status: 'error' as const, error: 'Unauthorized IPC sender' };
+    }
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, status: 'error' as const, error: 'Invalid feed payload' };
+    }
+    const p = payload as { targetPetId?: unknown; gift?: unknown };
+    const targetPetId = validatePetId(p.targetPetId);
+    const gift = validateFeedGiftPayload(p.gift);
+    if (!targetPetId || !gift) {
+      return { ok: false, status: 'error' as const, error: 'Invalid recipient or treat payload' };
+    }
+    return ensureSocialService().sendFeed(targetPetId, gift);
+  });
 }
 
 const gotSingleLock = app.requestSingleInstanceLock();
@@ -568,6 +695,7 @@ if (!gotSingleLock) {
   });
 
   app.whenReady().then(() => {
+    setupSessionSecurity();
     registerIpcHandlers();
     createWindow();
     setupTray();

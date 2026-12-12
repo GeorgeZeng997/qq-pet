@@ -15,6 +15,12 @@ export function normalizeServerUrl(raw: string): string {
     candidate = candidate.replace(/^https:\/\//i, 'wss://');
   } else if (/^http:\/\//i.test(candidate)) {
     candidate = candidate.replace(/^http:\/\//i, 'ws://');
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(candidate) && !/^wss?:\/\//i.test(candidate)) {
+    // Allow bare host:port (e.g. 127.0.0.1:18195 or pet.example.com:8443), reject unsafe schemes like javascript: or file:
+    const looksLikeHostPort = /^[a-z0-9.-]+:\d+(\/|$)/i.test(candidate);
+    if (!looksLikeHostPort) return '';
+    const isLocal = /^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(candidate);
+    candidate = `${isLocal ? 'ws' : 'wss'}://${candidate}`;
   } else if (!/^wss?:\/\//i.test(candidate)) {
     const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(candidate);
     candidate = `${isLocal ? 'ws' : 'wss'}://${candidate}`;
@@ -22,11 +28,13 @@ export function normalizeServerUrl(raw: string): string {
 
   try {
     const parsed = new URL(candidate);
+    if (parsed.protocol !== 'wss:' && parsed.protocol !== 'ws:') return '';
+    if (!parsed.hostname) return '';
     const trimmedPath = parsed.pathname.replace(/\/+$/, '');
     parsed.pathname = trimmedPath || '/ws';
     return parsed.toString();
   } catch {
-    return candidate;
+    return '';
   }
 }
 

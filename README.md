@@ -17,19 +17,27 @@ A cross-platform nostalgic desktop penguin pet built with **Electron + React + T
 5. **Retro Flash Arcade & Local SWF Support**: Play bundled classic Flash mini-games offline via Ruffle WASM, or import / drag-and-drop custom `.swf` files.
 6. **AI Companion Chat**: Supports OpenAI-compatible endpoints (DeepSeek, OpenAI, Moonshot/Kimi, local Ollama), quick prompts, proactive check-ins, and a growth diary timeline.
 
-## Run Locally
+## Security Architecture
+
+- **Hardened Electron Sandbox**: Renderer runs with `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webSecurity: true`, strict Content-Security-Policy (no outbound renderer `connect-src` in production), blocked `<webview>` / top-level navigation, and `http(s):`-only external URL validation.
+- **Main-Process Secret Isolation & IPC Validation**: Ed25519 identity private keys are redacted before `state:load` and never writable by the renderer; all IPC channels validate sender origin and argument schemas; local `.swf` loading enforces `.swf` extension, 25 MiB cap, and SWF magic-byte (`FWS`/`CWS`/`ZWS`) checks.
+- **Hardened E2EE & Stealth Relay (`server/index.js`)**: Strict 12-byte IV / 16-byte AES-GCM tag enforcement, RFC 7748 all-zero X25519 secret rejection, strict clock-skew & replay protection, per-IP connection caps, auth brute-force lockout, per-session rate limiting, and automatic stale-roster / dead-socket cleanup.
+
+## Run Locally & Test
 
 ```bash
 npm install
-npm run dev    # Development mode (Vite HMR + Electron)
-npm start      # Build and launch production Electron app
+npm run dev       # Development mode (Vite HMR + Electron)
+npm start         # Build and launch production Electron app
+npm run typecheck # Run strict TypeScript checks (renderer + Electron main)
+npm test          # Run automated E2EE, IPC security, and relay integration tests
 ```
 
 On Windows, you can also double-click `launch-pet.vbs` (silent) or `launch-pet.bat` after running `npm run build`.
 
 ## Build & Release via GitHub Actions
 
-- **CI (`.github/workflows/ci.yml`)**: Automatically runs TypeScript checks, production Vite/Electron builds, and relay server validation on every push to `main`.
+- **CI (`.github/workflows/ci.yml`)**: Automatically runs TypeScript checks, unit & E2EE relay integration tests (`npm test`), production Vite/Electron builds, and relay server validation on every push to `main`.
 - **Windows Release (`.github/workflows/release.yml`)**: Push a tag like `v0.1.0` (or trigger manually from the Actions tab) to build a portable `QQPet-*-win-x64-portable.exe` and `QQPet-*-win-x64.zip` and attach them to GitHub Releases.
 - Local Windows packaging:
   ```bash

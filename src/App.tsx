@@ -91,6 +91,7 @@ export const App: React.FC = () => {
   const saveTimerRef = useRef<number | null>(null);
   const pendingSaveStateRef = useRef<AppState | null>(null);
   const singleClickTimerRef = useRef<number | null>(null);
+  const isSendingAIRef = useRef(false);
   const visitorEnterTimerRef = useRef<number | null>(null);
   const visitorStayTimerRef = useRef<number | null>(null);
   const visitorLeaveTimerRef = useRef<number | null>(null);
@@ -240,7 +241,19 @@ export const App: React.FC = () => {
     [scheduleVisitorDeparture]
   );
 
-  useEffect(() => clearVisitorTimers, [clearVisitorTimers]);
+  useEffect(() => {
+    return () => {
+      clearVisitorTimers();
+      if (speechTimerRef.current) {
+        window.clearTimeout(speechTimerRef.current);
+        speechTimerRef.current = null;
+      }
+      if (singleClickTimerRef.current) {
+        window.clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+      }
+    };
+  }, [clearVisitorTimers]);
 
   const showBubble = useCallback((text: string, durationMs = 6500, fromPeerId: string | null = null) => {
     setSpeechBubble(text);
@@ -330,9 +343,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     let mounted = true;
     async function init() {
-      const loaded = window.qqPetAPI
-        ? await window.qqPetAPI.loadState()
-        : loadBrowserFallbackState();
+      let loaded: AppState;
+      try {
+        loaded = window.qqPetAPI
+          ? await window.qqPetAPI.loadState()
+          : loadBrowserFallbackState();
+      } catch {
+        loaded = loadBrowserFallbackState();
+      }
       if (!mounted) return;
       const ticked = applyTimeTick(loaded.pet, Date.now());
       const merged: AppState = {
@@ -394,9 +412,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!window.qqPetAPI) return;
     let mounted = true;
-    window.qqPetAPI.socialGetSnapshot().then((snap) => {
-      if (mounted) setSocialSnapshot(snap);
-    });
+    window.qqPetAPI
+      .socialGetSnapshot()
+      .then((snap) => {
+        if (mounted) setSocialSnapshot(snap);
+      })
+      .catch(() => {
+        // Ignore transient IPC error during startup
+      });
 
     const unsubState = window.qqPetAPI.onSocialState((snap) => {
       setSocialSnapshot(snap);
@@ -542,12 +565,13 @@ export const App: React.FC = () => {
     }
 
     let cancelled = false;
+    let stepping = false;
     let dir: -1 | 1 = Math.random() > 0.5 ? 1 : -1;
     let walkingPhase = false;
     let ticksLeft = 75;
 
     const stepId = window.setInterval(async () => {
-      if (cancelled || !window.qqPetAPI) return;
+      if (cancelled || stepping || !window.qqPetAPI) return;
       const cur = stateRef.current;
       if (!cur || !cur.autoWalk || cur.pet.activity !== 'idle' || isHoveringRef.current || dragStateRef.current.active) {
         setWalkDirection(null);
@@ -570,21 +594,26 @@ export const App: React.FC = () => {
         return;
       }
 
-      const metrics = await window.qqPetAPI.getWindowMetrics();
-      if (cancelled || !metrics) return;
+      stepping = true;
+      try {
+        const metrics = await window.qqPetAPI.getWindowMetrics();
+        if (cancelled || !metrics) return;
 
-      const minX = metrics.workArea.x + 8;
-      const maxX = metrics.workArea.x + metrics.workArea.width - metrics.width - 8;
-      const nextX = metrics.x + dir * 2;
+        const minX = metrics.workArea.x + 8;
+        const maxX = metrics.workArea.x + metrics.workArea.width - metrics.width - 8;
+        const nextX = metrics.x + dir * 2;
 
-      if (nextX <= minX) {
-        dir = 1;
-      } else if (nextX >= maxX) {
-        dir = -1;
+        if (nextX <= minX) {
+          dir = 1;
+        } else if (nextX >= maxX) {
+          dir = -1;
+        }
+
+        setWalkDirection(dir < 0 ? 'left' : 'right');
+        window.qqPetAPI.setWindowPosition(metrics.x + dir * 2, metrics.y);
+      } finally {
+        stepping = false;
       }
-
-      setWalkDirection(dir < 0 ? 'left' : 'right');
-      window.qqPetAPI.setWindowPosition(metrics.x + dir * 2, metrics.y);
     }, 85);
 
     return () => {
@@ -641,8 +670,9 @@ export const App: React.FC = () => {
   const triggerAIChat = useCallback(
     async (userMessage: string, proactive = false) => {
       const current = stateRef.current;
-      if (!current || isSendingAI) return;
+      if (!current || isSendingAIRef.current) return;
 
+      isSendingAIRef.current = true;
       setIsSendingAI(true);
       setAiNotice(null);
 
@@ -690,10 +720,11 @@ export const App: React.FC = () => {
         showBubble(res.reply, 8500);
         playSound('notify', current.soundEnabled);
       } finally {
+        isSendingAIRef.current = false;
         setIsSendingAI(false);
       }
     },
-    [isSendingAI, showBubble, updateState]
+    [showBubble, updateState]
   );
 
   useEffect(() => {

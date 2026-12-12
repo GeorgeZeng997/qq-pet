@@ -38,9 +38,36 @@ function copyRuffleAssets(): Plugin {
   };
 }
 
+function injectProductionCsp(): Plugin {
+  const metaCsp = [
+    "default-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "media-src 'self' data: blob:",
+    "connect-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ');
+
+  return {
+    name: 'inject-production-csp',
+    apply: 'build',
+    transformIndexHtml(html) {
+      return html.replace(
+        '<meta charset="UTF-8" />',
+        `<meta charset="UTF-8" />\n    <meta http-equiv="Content-Security-Policy" content="${metaCsp}" />`
+      );
+    },
+  };
+}
+
 export default defineConfig({
   base: './',
-  plugins: [react(), copyRuffleAssets()],
+  plugins: [react(), copyRuffleAssets(), injectProductionCsp()],
   server: {
     port: 5173,
     strictPort: true,

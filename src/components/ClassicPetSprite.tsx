@@ -176,7 +176,9 @@ export const ClassicPetSprite: React.FC<ClassicPetSpriteProps> = ({
         idx = (idx + 1) % frameCount;
       };
       render();
-      timerId = window.setInterval(render, Math.round(1000 / fps));
+      if (!cancelled && frameCount > 1) {
+        timerId = window.setInterval(render, Math.round(1000 / fps));
+      }
     };
 
     const drawAtlasLoop = (atlas: LoadedAtlas, fps: number) => {
@@ -187,7 +189,9 @@ export const ClassicPetSprite: React.FC<ClassicPetSpriteProps> = ({
         idx = (idx + 1) % atlas.frames.length;
       };
       render();
-      timerId = window.setInterval(render, Math.round(1000 / fps));
+      if (!cancelled && atlas.frames.length > 1) {
+        timerId = window.setInterval(render, Math.round(1000 / fps));
+      }
     };
 
     const drawAtlasOnce = (atlas: LoadedAtlas, fps: number, onDone: () => void) => {
@@ -205,7 +209,9 @@ export const ClassicPetSprite: React.FC<ClassicPetSpriteProps> = ({
         }
       };
       render();
-      timerId = window.setInterval(render, Math.round(1000 / fps));
+      if (!cancelled && idx < atlas.frames.length) {
+        timerId = window.setInterval(render, Math.round(1000 / fps));
+      }
     };
 
     async function startAnimation() {

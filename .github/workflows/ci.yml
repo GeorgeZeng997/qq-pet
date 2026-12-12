@@ -22,9 +22,10 @@ jobs:
       - name: Install desktop dependencies
         run: npm ci
 
-      - name: Typecheck & build desktop app
+      - name: Typecheck, test & build desktop app
         run: |
           npm run typecheck
+          npm test
           npm run build
 
       - name: Verify relay server
@@ -32,3 +33,4 @@ jobs:
         run: |
           npm ci
           node --check index.js
+          node index.js --derive-auth-key "ci-smoke-test" >/dev/null

@@ -1,6 +1,21 @@
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import {
+  computePetId,
+  createSocialIdentity,
+  decryptDirectMessage,
+  decryptProfile,
+  derivePassphraseKeys,
+  DirectPlainPayload,
+  EncryptedBox,
+  encryptDirectMessage,
+  encryptProfile,
+  generateSignedEphemeral,
+  petToProfile,
+  verifyPeerEphemeralKey,
+} from './e2eeCrypto';
+import { isAllowedRelayUrl, PET_ID_REGEX, validateFeedGiftPayload } from './security';
+import {
   FeedGiftPayload,
   IncomingSocialEvent,
   PeerInfo,
@@ -14,20 +29,12 @@ import {
   SocialSnapshot,
 } from './types';
 
-const KDF_SALT = 'qq-pet-e2ee-v1-salt';
-const AUTH_HKDF_INFO = 'qq-pet-server-auth-v1';
-const ROSTER_HKDF_INFO = 'qq-pet-roster-enc-v1';
-const DM_HKDF_INFO = 'qq-pet-dm-v1';
+export { createSocialIdentity, petToProfile };
+
 const HEARTBEAT_MS = 25000;
 const SEEN_MSG_TTL_MS = 15 * 60 * 1000;
 const MAX_SEEN_MSG_IDS = 2000;
-const MAX_MSG_CLOCK_SKEW_MS = 10 * 60 * 1000;
-
-interface EncryptedBox {
-  iv: string;
-  tag: string;
-  data: string;
-}
+const MAX_WS_PAYLOAD_BYTES = 32 * 1024;
 
 interface ServerPeerRecord {
   petId: string;
@@ -42,86 +49,6 @@ interface ServerPeerRecord {
 interface VerifiedPeer extends PeerInfo {
   identityPubKey: string;
   ephemeralPubKey: string | null;
-}
-
-type DirectPlainPayload =
-  | { kind: 'text'; msgId: string; text: string; sentAt: number }
-  | { kind: 'poke'; msgId: string; sentAt: number }
-  | ({ kind: 'feed'; msgId: string; sentAt: number } & FeedGiftPayload);
-
-export function createSocialIdentity(): SocialIdentity {
-  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
-  const pubDer = publicKey.export({ format: 'der', type: 'spki' });
-  const privDer = privateKey.export({ format: 'der', type: 'pkcs8' });
-  const petId = crypto.createHash('sha256').update(pubDer).digest('hex').slice(0, 16);
-  return {
-    petId,
-    identityPubKey: pubDer.toString('base64'),
-    identityPrivKey: privDer.toString('base64'),
-  };
-}
-
-function derivePassphraseKeys(passphrase: string): { authKey: Buffer; rosterKey: Buffer } {
-  const normalized = passphrase.trim();
-  const master = crypto.scryptSync(normalized, KDF_SALT, 32, { N: 16384, r: 8, p: 1 });
-  const authKey = Buffer.from(crypto.hkdfSync('sha256', master, Buffer.alloc(0), AUTH_HKDF_INFO, 32));
-  const rosterKey = Buffer.from(crypto.hkdfSync('sha256', master, Buffer.alloc(0), ROSTER_HKDF_INFO, 32));
-  return { authKey, rosterKey };
-}
-
-function computePetId(identityPubKeyB64: string): string {
-  const der = Buffer.from(identityPubKeyB64, 'base64');
-  return crypto.createHash('sha256').update(der).digest('hex').slice(0, 16);
-}
-
-function encryptProfile(profile: PeerProfile, rosterKey: Buffer, petId: string): EncryptedBox {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', rosterKey, iv);
-  cipher.setAAD(Buffer.from(petId, 'utf-8'));
-  const enc = Buffer.concat([cipher.update(JSON.stringify(profile), 'utf-8'), cipher.final()]);
-  return {
-    iv: iv.toString('base64'),
-    tag: cipher.getAuthTag().toString('base64'),
-    data: enc.toString('base64'),
-  };
-}
-
-function decryptProfile(box: EncryptedBox, rosterKey: Buffer, petId: string): PeerProfile | null {
-  try {
-    const decipher = crypto.createDecipheriv(
-      'aes-256-gcm',
-      rosterKey,
-      Buffer.from(box.iv, 'base64')
-    );
-    decipher.setAAD(Buffer.from(petId, 'utf-8'));
-    decipher.setAuthTag(Buffer.from(box.tag, 'base64'));
-    const raw = Buffer.concat([
-      decipher.update(Buffer.from(box.data, 'base64')),
-      decipher.final(),
-    ]).toString('utf-8');
-    const parsed = JSON.parse(raw) as Partial<PeerProfile>;
-    return {
-      name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.slice(0, 20) : 'Mystery Pet',
-      gender: parsed.gender === 'girl' ? 'girl' : 'boy',
-      level: Number.isFinite(parsed.level) ? Number(parsed.level) : 1,
-      equippedAccessory: parsed.equippedAccessory ?? null,
-      activity: parsed.activity ?? 'idle',
-      activityLabel: parsed.activityLabel,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function petToProfile(pet: PetStats): PeerProfile {
-  return {
-    name: pet.name,
-    gender: pet.gender,
-    level: pet.level,
-    equippedAccessory: pet.equippedAccessory,
-    activity: pet.activity,
-    activityLabel: pet.activityLabel,
-  };
 }
 
 export class E2EESocialService {
@@ -204,6 +131,20 @@ export class E2EESocialService {
     this.onStateChange(this.getSnapshot());
   }
 
+  private zeroDerivedKeys(): void {
+    if (this.authKey) {
+      this.authKey.fill(0);
+      this.authKey = null;
+    }
+    if (this.rosterKey) {
+      this.rosterKey.fill(0);
+      this.rosterKey = null;
+    }
+    this.ephemeralPrivKeyObj = null;
+    this.ephemeralPubB64 = '';
+    this.ephemeralSigB64 = '';
+  }
+
   private resolvePendingConnect(res: { ok: boolean; error?: string }): void {
     if (!this.pendingConnect) return;
     const p = this.pendingConnect;
@@ -222,6 +163,7 @@ export class E2EESocialService {
     this.lastAuthErrorReason = null;
     this.peers.clear();
     this.clearReconnectTimer();
+    this.zeroDerivedKeys();
 
     const url = config.serverUrl.trim();
     const pass = config.passphrase.trim();
@@ -229,6 +171,14 @@ export class E2EESocialService {
       this.cleanupSocket();
       this.status = 'disconnected';
       this.errorMsg = 'Please enter the server domain and shared passphrase';
+      this.emitState();
+      return Promise.resolve({ ok: false, error: this.errorMsg });
+    }
+
+    if (!isAllowedRelayUrl(url)) {
+      this.cleanupSocket();
+      this.status = 'error';
+      this.errorMsg = 'Invalid relay URL: only ws:// and wss:// endpoints are allowed';
       this.emitState();
       return Promise.resolve({ ok: false, error: this.errorMsg });
     }
@@ -266,6 +216,8 @@ export class E2EESocialService {
     this.resolvePendingConnect({ ok: false, error: 'Connection cancelled' });
     this.clearReconnectTimer();
     this.cleanupSocket();
+    this.zeroDerivedKeys();
+    this.seenMsgIds.clear();
     this.status = 'disconnected';
     this.errorMsg = undefined;
     this.peers.clear();
@@ -286,11 +238,18 @@ export class E2EESocialService {
       this.rosterKey
     ) {
       const encryptedProfile = encryptProfile(nextProfile, this.rosterKey, this.identity.petId);
-      this.ws.send(JSON.stringify({ type: 'profile_update', encryptedProfile }));
+      try {
+        this.ws.send(JSON.stringify({ type: 'profile_update', encryptedProfile }));
+      } catch {
+        // Socket close handler manages recovery
+      }
     }
   }
 
   public async sendText(targetPetId: string, text: string): Promise<SocialSendResult> {
+    if (!PET_ID_REGEX.test(targetPetId)) {
+      return { ok: false, status: 'error', error: 'Invalid recipient ID' };
+    }
     const trimmed = text.trim().slice(0, 500);
     if (!trimmed) return { ok: false, status: 'error', error: 'Message cannot be empty' };
     const msgId = `m-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
@@ -303,6 +262,9 @@ export class E2EESocialService {
   }
 
   public async sendPoke(targetPetId: string): Promise<SocialSendResult> {
+    if (!PET_ID_REGEX.test(targetPetId)) {
+      return { ok: false, status: 'error', error: 'Invalid recipient ID' };
+    }
     const msgId = `p-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     return this.sendDirectPayload(targetPetId, {
       kind: 'poke',
@@ -312,31 +274,27 @@ export class E2EESocialService {
   }
 
   public async sendFeed(targetPetId: string, gift: FeedGiftPayload): Promise<SocialSendResult> {
+    if (!PET_ID_REGEX.test(targetPetId)) {
+      return { ok: false, status: 'error', error: 'Invalid recipient ID' };
+    }
+    const sanitized = validateFeedGiftPayload(gift);
+    if (!sanitized) {
+      return { ok: false, status: 'error', error: 'Invalid feed gift payload' };
+    }
     const msgId = `f-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     return this.sendDirectPayload(targetPetId, {
       kind: 'feed',
       msgId,
       sentAt: Date.now(),
-      ...gift,
+      ...sanitized,
     });
   }
 
   private generateFreshEphemeral(): void {
-    const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
-    this.ephemeralPubB64 = publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
-    this.ephemeralPrivKeyObj = privateKey;
-
-    const idPrivObj = crypto.createPrivateKey({
-      key: Buffer.from(this.identity.identityPrivKey, 'base64'),
-      format: 'der',
-      type: 'pkcs8',
-    });
-    const sig = crypto.sign(
-      null,
-      Buffer.from(`ephemeral|${this.identity.petId}|${this.ephemeralPubB64}`, 'utf-8'),
-      idPrivObj
-    );
-    this.ephemeralSigB64 = sig.toString('base64');
+    const eph = generateSignedEphemeral(this.identity);
+    this.ephemeralPubB64 = eph.ephemeralPubB64;
+    this.ephemeralPrivKeyObj = eph.ephemeralPrivKeyObj;
+    this.ephemeralSigB64 = eph.ephemeralSigB64;
   }
 
   private openSocket(): void {
@@ -353,6 +311,7 @@ export class E2EESocialService {
     try {
       ws = new WebSocket(this.config.serverUrl.trim(), {
         handshakeTimeout: 8000,
+        maxPayload: MAX_WS_PAYLOAD_BYTES,
       });
     } catch (err) {
       this.status = 'error';
@@ -374,6 +333,7 @@ export class E2EESocialService {
       if (this.ws !== ws) return;
       try {
         const msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>;
+        if (!msg || typeof msg !== 'object') return;
         this.handleServerMessage(ws, msg);
       } catch {
         // Ignore malformed server frame
@@ -418,7 +378,9 @@ export class E2EESocialService {
       }
 
       this.status = 'disconnected';
-      this.errorMsg = reason ? `Disconnected (${code}: ${reason}), reconnecting...` : 'Disconnected, reconnecting...';
+      this.errorMsg = reason
+        ? `Disconnected (${code}: ${reason}), reconnecting...`
+        : 'Disconnected, reconnecting...';
       this.emitState();
       this.resolvePendingConnect({ ok: false, error: this.errorMsg });
       this.scheduleReconnect();
@@ -434,9 +396,14 @@ export class E2EESocialService {
 
   private handleServerMessage(ws: WebSocket, msg: Record<string, unknown>): void {
     const type = msg.type;
+
+    // Only respond to challenge during the pre-auth handshake (prevents post-auth HMAC oracle)
     if (type === 'challenge' && typeof msg.nonce === 'string') {
+      if (this.status !== 'authenticating') return;
       if (!this.authKey || !this.rosterKey || !this.currentProfile) return;
       const nonce = msg.nonce;
+      if (nonce.length < 16 || nonce.length > 256) return;
+
       const proof = crypto
         .createHmac('sha256', this.authKey)
         .update(`${nonce}|${this.identity.petId}|${this.identity.identityPubKey}|${this.ephemeralPubB64}`)
@@ -448,21 +415,26 @@ export class E2EESocialService {
         this.identity.petId
       );
 
-      ws.send(
-        JSON.stringify({
-          type: 'auth',
-          petId: this.identity.petId,
-          identityPubKey: this.identity.identityPubKey,
-          ephemeralPubKey: this.ephemeralPubB64,
-          ephemeralSig: this.ephemeralSigB64,
-          encryptedProfile,
-          proof,
-        })
-      );
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'auth',
+            petId: this.identity.petId,
+            identityPubKey: this.identity.identityPubKey,
+            ephemeralPubKey: this.ephemeralPubB64,
+            ephemeralSig: this.ephemeralSigB64,
+            encryptedProfile,
+            proof,
+          })
+        );
+      } catch {
+        // Handled via close/error
+      }
       return;
     }
 
     if (type === 'auth_ok') {
+      if (this.status !== 'authenticating') return;
       this.status = 'connected';
       this.errorMsg = undefined;
       this.reconnectAttempts = 0;
@@ -489,6 +461,8 @@ export class E2EESocialService {
       this.resolvePendingConnect({ ok: false, error: this.errorMsg });
       return;
     }
+
+    if (this.status !== 'connected') return;
 
     if (type === 'roster' && Array.isArray(msg.peers)) {
       this.peers.clear();
@@ -520,7 +494,8 @@ export class E2EESocialService {
           });
           return;
         }
-        const status = msg.status === 'delivered' ? 'delivered' : msg.status === 'offline' ? 'offline' : 'error';
+        const status =
+          msg.status === 'delivered' ? 'delivered' : msg.status === 'offline' ? 'offline' : 'error';
         pending.resolve({
           ok: status === 'delivered',
           msgId: msg.msgId,
@@ -539,6 +514,7 @@ export class E2EESocialService {
   private ingestPeerRecord(raw: ServerPeerRecord): void {
     if (!this.rosterKey) return;
     if (!raw || typeof raw.petId !== 'string' || typeof raw.identityPubKey !== 'string') return;
+    if (!PET_ID_REGEX.test(raw.petId)) return;
     // Verify petId binds cryptographically to identityPubKey
     if (computePetId(raw.identityPubKey) !== raw.petId) return;
 
@@ -552,52 +528,23 @@ export class E2EESocialService {
     };
 
     let verifiedEphemeral: string | null = null;
-    if (raw.online && raw.ephemeralPubKey && raw.ephemeralSig) {
-      try {
-        const pubObj = crypto.createPublicKey({
-          key: Buffer.from(raw.identityPubKey, 'base64'),
-          format: 'der',
-          type: 'spki',
-        });
-        const ok = crypto.verify(
-          null,
-          Buffer.from(`ephemeral|${raw.petId}|${raw.ephemeralPubKey}`, 'utf-8'),
-          pubObj,
-          Buffer.from(raw.ephemeralSig, 'base64')
-        );
-        if (ok) {
-          verifiedEphemeral = raw.ephemeralPubKey;
-        }
-      } catch {
-        verifiedEphemeral = null;
-      }
+    if (
+      raw.online &&
+      typeof raw.ephemeralPubKey === 'string' &&
+      typeof raw.ephemeralSig === 'string' &&
+      verifyPeerEphemeralKey(raw.petId, raw.identityPubKey, raw.ephemeralPubKey, raw.ephemeralSig)
+    ) {
+      verifiedEphemeral = raw.ephemeralPubKey;
     }
 
     this.peers.set(raw.petId, {
       petId: raw.petId,
       identityPubKey: raw.identityPubKey,
       online: Boolean(raw.online && verifiedEphemeral),
-      lastSeenAt: Number(raw.lastSeenAt) || Date.now(),
+      lastSeenAt: Number.isFinite(Number(raw.lastSeenAt)) ? Number(raw.lastSeenAt) : Date.now(),
       profile,
       ephemeralPubKey: verifiedEphemeral,
     });
-  }
-
-  private deriveDmKey(peerId: string, peerEphemeralPubB64: string): Buffer {
-    if (!this.ephemeralPrivKeyObj) {
-      throw new Error('Ephemeral key not initialized');
-    }
-    const peerPubObj = crypto.createPublicKey({
-      key: Buffer.from(peerEphemeralPubB64, 'base64'),
-      format: 'der',
-      type: 'spki',
-    });
-    const shared = crypto.diffieHellman({
-      privateKey: this.ephemeralPrivKeyObj,
-      publicKey: peerPubObj,
-    });
-    const salt = [this.identity.petId, peerId].sort().join(':');
-    return Buffer.from(crypto.hkdfSync('sha256', shared, salt, DM_HKDF_INFO, 32));
   }
 
   private async sendDirectPayload(
@@ -608,56 +555,37 @@ export class E2EESocialService {
     if (this.status !== 'connected' || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return { ok: false, status: 'error', error: 'Not connected to the relay server' };
     }
+    if (!this.ephemeralPrivKeyObj || !this.ephemeralPubB64) {
+      return { ok: false, status: 'error', error: 'E2EE session key not ready' };
+    }
     const peer = this.peers.get(targetPetId);
     if (!peer || !peer.online || !peer.ephemeralPubKey) {
-      return { ok: false, status: 'offline', error: 'Friend is offline — only online pets can receive messages' };
+      return {
+        ok: false,
+        status: 'offline',
+        error: 'Friend is offline — only online pets can receive messages',
+      };
     }
 
-    let dmKey: Buffer;
+    let envelope;
     try {
-      dmKey = this.deriveDmKey(peer.petId, peer.ephemeralPubKey);
+      envelope = encryptDirectMessage({
+        senderIdentity: this.identity,
+        senderEphemeralPriv: this.ephemeralPrivKeyObj,
+        senderEphemeralPubB64: this.ephemeralPubB64,
+        recipientPetId: peer.petId,
+        recipientEphemeralPubB64: peer.ephemeralPubKey,
+        payload,
+      });
     } catch {
       return { ok: false, status: 'error', error: 'E2EE key agreement failed' };
     }
-
-    const iv = crypto.randomBytes(12);
-    const aad = Buffer.from(`${this.identity.petId}|${peer.petId}|${payload.msgId}`, 'utf-8');
-    const cipher = crypto.createCipheriv('aes-256-gcm', dmKey, iv);
-    cipher.setAAD(aad);
-    const encrypted = Buffer.concat([
-      cipher.update(JSON.stringify(payload), 'utf-8'),
-      cipher.final(),
-    ]);
-    const tag = cipher.getAuthTag();
-
-    const ivB64 = iv.toString('base64');
-    const tagB64 = tag.toString('base64');
-    const ciphertextB64 = encrypted.toString('base64');
-
-    const idPrivObj = crypto.createPrivateKey({
-      key: Buffer.from(this.identity.identityPrivKey, 'base64'),
-      format: 'der',
-      type: 'pkcs8',
-    });
-    const sigBuf = crypto.sign(
-      null,
-      Buffer.from(
-        `${this.identity.petId}|${peer.petId}|${payload.msgId}|${ivB64}|${tagB64}|${ciphertextB64}`,
-        'utf-8'
-      ),
-      idPrivObj
-    );
 
     const frame = {
       type: 'dm',
       to: peer.petId,
       toEphemeralPub: peer.ephemeralPubKey,
-      msgId: payload.msgId,
-      fromEphemeralPub: this.ephemeralPubB64,
-      iv: ivB64,
-      tag: tagB64,
-      ciphertext: ciphertextB64,
-      sig: sigBuf.toString('base64'),
+      ...envelope,
     };
 
     const result = await new Promise<SocialSendResult & { staleKey?: boolean }>((resolve) => {
@@ -672,7 +600,12 @@ export class E2EESocialService {
       } catch {
         clearTimeout(timer);
         this.pendingAcks.delete(payload.msgId);
-        resolve({ ok: false, msgId: payload.msgId, status: 'error', error: 'Network send failed' });
+        resolve({
+          ok: false,
+          msgId: payload.msgId,
+          status: 'error',
+          error: 'Network send failed',
+        });
       }
     });
 
@@ -714,15 +647,27 @@ export class E2EESocialService {
   }
 
   private handleIncomingDm(msg: Record<string, unknown>): void {
+    if (!this.ephemeralPrivKeyObj) return;
+
     const from = typeof msg.from === 'string' ? msg.from : '';
     const msgId = typeof msg.msgId === 'string' ? msg.msgId : '';
     const fromEphemeralPub = typeof msg.fromEphemeralPub === 'string' ? msg.fromEphemeralPub : '';
-    const ivB64 = typeof msg.iv === 'string' ? msg.iv : '';
-    const tagB64 = typeof msg.tag === 'string' ? msg.tag : '';
-    const ciphertextB64 = typeof msg.ciphertext === 'string' ? msg.ciphertext : '';
-    const sigB64 = typeof msg.sig === 'string' ? msg.sig : '';
+    const iv = typeof msg.iv === 'string' ? msg.iv : '';
+    const tag = typeof msg.tag === 'string' ? msg.tag : '';
+    const ciphertext = typeof msg.ciphertext === 'string' ? msg.ciphertext : '';
+    const sig = typeof msg.sig === 'string' ? msg.sig : '';
 
-    if (!from || !msgId || !fromEphemeralPub || !ivB64 || !tagB64 || !ciphertextB64 || !sigB64) {
+    if (
+      !PET_ID_REGEX.test(from) ||
+      from === this.identity.petId ||
+      !msgId ||
+      msgId.length > 128 ||
+      !fromEphemeralPub ||
+      !iv ||
+      !tag ||
+      !ciphertext ||
+      !sig
+    ) {
       return;
     }
 
@@ -731,104 +676,82 @@ export class E2EESocialService {
 
     const peer = this.peers.get(from);
     if (!peer || !peer.ephemeralPubKey) return;
-    // Enforce sender's verified online ephemeral key matches envelope
-    if (peer.ephemeralPubKey !== fromEphemeralPub) return;
 
-    try {
-      const peerIdPub = crypto.createPublicKey({
-        key: Buffer.from(peer.identityPubKey, 'base64'),
-        format: 'der',
-        type: 'spki',
-      });
-      const sigOk = crypto.verify(
-        null,
-        Buffer.from(
-          `${from}|${this.identity.petId}|${msgId}|${ivB64}|${tagB64}|${ciphertextB64}`,
-          'utf-8'
-        ),
-        peerIdPub,
-        Buffer.from(sigB64, 'base64')
-      );
-      if (!sigOk) return;
+    const payload = decryptDirectMessage({
+      recipientPetId: this.identity.petId,
+      recipientEphemeralPriv: this.ephemeralPrivKeyObj,
+      senderPetId: from,
+      senderIdentityPubKeyB64: peer.identityPubKey,
+      expectedSenderEphemeralPubB64: peer.ephemeralPubKey,
+      envelope: {
+        msgId,
+        fromEphemeralPub,
+        iv,
+        tag,
+        ciphertext,
+        sig,
+      },
+    });
+    if (!payload) return;
+    if (!this.recordSeenMessage(msgId)) return;
 
-      const dmKey = this.deriveDmKey(from, fromEphemeralPub);
-      const decipher = crypto.createDecipheriv('aes-256-gcm', dmKey, Buffer.from(ivB64, 'base64'));
-      decipher.setAAD(Buffer.from(`${from}|${this.identity.petId}|${msgId}`, 'utf-8'));
-      decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
-      const plainRaw = Buffer.concat([
-        decipher.update(Buffer.from(ciphertextB64, 'base64')),
-        decipher.final(),
-      ]).toString('utf-8');
+    const ts = payload.sentAt;
+    let message: PeerMessage;
+    let feedGift: FeedGiftPayload | undefined;
 
-      const payload = JSON.parse(plainRaw) as DirectPlainPayload;
-      if (!payload || payload.msgId !== msgId) return;
-
-      const sentAt = Number(payload.sentAt);
-      if (Number.isFinite(sentAt) && Math.abs(Date.now() - sentAt) > MAX_MSG_CLOCK_SKEW_MS) {
-        return;
-      }
-      if (!this.recordSeenMessage(msgId)) return;
-
-      const ts = Number.isFinite(sentAt) && sentAt > 0 ? sentAt : Date.now();
-      let message: PeerMessage;
-      let feedGift: FeedGiftPayload | undefined;
-
-      if (payload.kind === 'text') {
-        message = {
-          id: msgId,
-          peerId: from,
-          direction: 'in',
-          kind: 'text',
-          text: String(payload.text || '').slice(0, 500),
-          timestamp: ts,
-          status: 'delivered',
-        };
-      } else if (payload.kind === 'poke') {
-        message = {
-          id: msgId,
-          peerId: from,
-          direction: 'in',
-          kind: 'poke',
-          text: `${peer.profile.name} poked your belly!`,
-          timestamp: ts,
-          status: 'delivered',
-        };
-      } else if (payload.kind === 'feed') {
-        feedGift = {
-          itemId: payload.itemId,
-          itemName: payload.itemName,
-          itemEmoji: payload.itemEmoji,
-          hunger: Number(payload.hunger) || 15,
-          mood: Number(payload.mood) || 8,
-          energy: payload.energy,
-          cleanliness: payload.cleanliness,
-          health: payload.health,
-        };
-        message = {
-          id: msgId,
-          peerId: from,
-          direction: 'in',
-          kind: 'feed',
-          text: `${peer.profile.name} treated you to ${feedGift.itemEmoji} ${feedGift.itemName}!`,
-          itemId: feedGift.itemId,
-          itemName: feedGift.itemName,
-          itemEmoji: feedGift.itemEmoji,
-          timestamp: ts,
-          status: 'delivered',
-        };
-      } else {
-        return;
-      }
-
-      this.onIncoming({
-        type: 'message',
-        message,
-        peerName: peer.profile.name,
-        feedGift,
-      });
-    } catch {
-      // Decryption or signature verification failed — drop silently
+    if (payload.kind === 'text') {
+      message = {
+        id: msgId,
+        peerId: from,
+        direction: 'in',
+        kind: 'text',
+        text: payload.text,
+        timestamp: ts,
+        status: 'delivered',
+      };
+    } else if (payload.kind === 'poke') {
+      message = {
+        id: msgId,
+        peerId: from,
+        direction: 'in',
+        kind: 'poke',
+        text: `${peer.profile.name} poked your belly!`,
+        timestamp: ts,
+        status: 'delivered',
+      };
+    } else if (payload.kind === 'feed') {
+      feedGift = {
+        itemId: payload.itemId,
+        itemName: payload.itemName,
+        itemEmoji: payload.itemEmoji,
+        hunger: payload.hunger,
+        mood: payload.mood,
+        energy: payload.energy,
+        cleanliness: payload.cleanliness,
+        health: payload.health,
+      };
+      message = {
+        id: msgId,
+        peerId: from,
+        direction: 'in',
+        kind: 'feed',
+        text: `${peer.profile.name} treated you to ${feedGift.itemEmoji} ${feedGift.itemName}!`,
+        itemId: feedGift.itemId,
+        itemName: feedGift.itemName,
+        itemEmoji: feedGift.itemEmoji,
+        timestamp: ts,
+        status: 'delivered',
+      };
+    } else {
+      return;
     }
+
+    this.onIncoming({
+      type: 'message',
+      message,
+      peerName: peer.profile.name,
+      feedGift,
+    });
   }
 
   private startHeartbeat(): void {

@@ -51,6 +51,14 @@ function playTone(
   osc.connect(gain);
   gain.connect(ctx.destination);
 
+  osc.onended = () => {
+    try {
+      osc.disconnect();
+      gain.disconnect();
+    } catch {
+      // ignore already disconnected nodes
+    }
+  };
   osc.start(start);
   osc.stop(start + duration + 0.02);
 }
